@@ -327,6 +327,7 @@ struct server_slot {
     // SERVER_TASK_TYPE_SCORE: the summed log-probability and the number of the prompt tokens scored so far
     double  score_log_prob = 0.0;
     int32_t score_n        = 0;
+    std::vector<double> score_single_log_probs;
 
     // natlang guided generation (server-guidance.h)
     struct guide_state {
@@ -481,6 +482,7 @@ struct server_slot {
         last_nl_pos    = 0;
         score_log_prob = 0.0;
         score_n        = 0;
+        score_single_log_probs.clear();
         guided.reset();
         generated      = {};
         native_producing = false;
@@ -3322,12 +3324,45 @@ private:
     bool accumulate_score(server_slot & slot, int32_t n_batch_tokens, int32_t off) {
         const auto & tokens = slot.task->tokens;
         const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        const bool single_pass = !slot.task->score_single_tokens.empty();
         for (int32_t i = off; i < off + n_batch_tokens; i++) {
             const auto & entry = batch.tokens[i];
             if (entry.id_slot != slot.id || !entry.output || !entry.is_prompt) {
                 continue;
             }
             const int32_t next = entry.pos[0] + 1;
+            if (single_pass) {
+                if (next != slot.task->n_score_from) {
+                    continue;
+                }
+                for (const llama_token target : slot.task->score_single_tokens) {
+                    if (target < 0 || target >= n_vocab) {
+                        send_error(slot, "a scored reply must be text", ERROR_TYPE_INVALID_REQUEST);
+                        return false;
+                    }
+                }
+                const float * logits = llama_get_logits_ith(slot.ctx_tgt, i - off);
+                if (logits == nullptr) {
+                    send_error(slot, "failed to get logits", ERROR_TYPE_SERVER);
+                    return false;
+                }
+                float max_logit = logits[0];
+                for (int32_t v = 1; v < n_vocab; v++) {
+                    max_logit = std::max(max_logit, logits[v]);
+                }
+                double sum = 0.0;
+                for (int32_t v = 0; v < n_vocab; v++) {
+                    sum += std::exp((double) logits[v] - max_logit);
+                }
+                const double log_sum = std::log(sum);
+                slot.score_single_log_probs.clear();
+                slot.score_single_log_probs.reserve(slot.task->score_single_tokens.size());
+                for (const llama_token target : slot.task->score_single_tokens) {
+                    slot.score_single_log_probs.push_back((double) logits[target] - max_logit - log_sum);
+                }
+                slot.score_n += 1;
+                continue;
+            }
             if (next < slot.task->n_score_from || next >= slot.task->n_tokens()) {
                 continue;
             }
@@ -3356,6 +3391,28 @@ private:
     }
 
     void send_score(const server_slot & slot) {
+        if (!slot.task->score_single_tokens.empty()) {
+            if (slot.score_n != 1 || slot.score_single_log_probs.size() != slot.task->score_single_tokens.size()) {
+                send_error(slot, string_format("scored %d of 1 reply tokens", slot.score_n), ERROR_TYPE_SERVER);
+                return;
+            }
+            GGML_ASSERT(slot.task->score_single_ids.size() == slot.task->score_single_tokens.size());
+            GGML_ASSERT(slot.task->score_single_indices.size() == slot.task->score_single_tokens.size());
+
+            SLT_DBG(slot, "sending %zu single-pass score results\n", slot.score_single_log_probs.size());
+
+            for (size_t k = 0; k < slot.score_single_log_probs.size(); k++) {
+                auto res = std::make_unique<server_task_result_score>();
+                res->id       = slot.task->score_single_ids[k];
+                res->index    = slot.task->score_single_indices[k];
+                res->n_tokens = slot.task->n_tokens() + 1;
+                res->log_prob = slot.score_single_log_probs[k];
+                res->n_scored = 1;
+                queue_results.send(std::move(res));
+            }
+            return;
+        }
+
         auto res = std::make_unique<server_task_result_score>();
         res->id       = slot.task->id;
         res->index    = slot.task->index;
@@ -3835,6 +3892,23 @@ private:
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
                         break;
+                    }
+
+                    if (task.type == SERVER_TASK_TYPE_SCORE && !task.score_single_tokens.empty()) {
+                        // single-pass 1-token fast path: stub child_tasks only carried the extra result ids and
+                        // indices through post_tasks (for both llama-server and wllama); run in one slot with no children
+                        GGML_ASSERT(task.child_tasks.size() + 1 == task.score_single_tokens.size());
+                        task.score_single_ids.clear();
+                        task.score_single_indices.clear();
+                        task.score_single_ids.reserve(task.score_single_tokens.size());
+                        task.score_single_indices.reserve(task.score_single_tokens.size());
+                        task.score_single_ids.push_back(task.id);
+                        task.score_single_indices.push_back(task.index);
+                        for (const auto & child : task.child_tasks) {
+                            task.score_single_ids.push_back(child.id);
+                            task.score_single_indices.push_back(child.index);
+                        }
+                        task.child_tasks.clear();
                     }
 
                     if (task.is_parent()) {
@@ -5182,7 +5256,10 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-                                            if (cur.pos_max > pos_next) {
+                                            // a score continues at pos_max + 1 (cannot step back on recurrent state),
+                                            // so a checkpoint with pos_max == pos_next already baked in pos_next
+                                            if (slot.task->type == SERVER_TASK_TYPE_SCORE ? cur.pos_max >= pos_next
+                                                                                          : cur.pos_max > pos_next) {
                                                 return false;
                                             }
                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -8541,9 +8618,13 @@ std::vector<server_task> server_score_tasks(
     out.with_ids.assign(items.size(), false);
     out.alternatives.assign(items.size(), {});
     out.reasoned.assign(items.size(), false);
+    const char * single_pass_env = getenv("NATLANG_LLAMA_SINGLE_PASS_SCORE");
+    const bool allow_single_pass = !(single_pass_env != nullptr && std::string(single_pass_env) == "0");
+
     for (size_t i_item = 0; i_item < items.size(); i_item++) {
         const json & item = items[i_item];
         std::vector<server_task> own;
+        size_t n_item_results = 0;
         try {
             if (!item.is_object() || !item.contains("messages") || !item.at("messages").is_array()) {
                 throw std::invalid_argument("each item needs \"messages\"");
@@ -8817,19 +8898,53 @@ std::vector<server_task> server_score_tasks(
                 out.alternatives[i_item][alt_owner[k]].push_back(n_results + n_options + k);
                 full.push_back(std::move(alt[k]));
             }
-            for (auto & tokens : full) {
+            bool all_single_token = allow_single_pass && !full.empty();
+            for (const auto & tokens : full) {
                 if (tokens.size() <= n_from) {
                     throw std::invalid_argument("a continuation rendered no tokens of its own");
                 }
+                if (all_single_token && (tokens.size() != n_from + 1 || full[0].get_common_prefix(tokens) < n_from)) {
+                    all_single_token = false;
+                }
+            }
+            n_item_results = full.size();
+            if (all_single_token) {
+                // single-pass 1-token fast path: every continuation differs by exactly one token right after the
+                // shared prompt, so one slot evaluates the shared prefix once and scores every option from its
+                // final prompt-token logits (0 extra checkpoints, 0 continuation decodes)
                 server_task task(SERVER_TASK_TYPE_SCORE);
-                task.id           = rd.get_new_id();
-                task.index        = n_results + own.size();
-                task.params       = task_params;
-                task.n_score_from = (int32_t) n_from;
-                // a boundary at or past the shared prefix adds nothing: the shared prefix is checkpointed anyway
-                task.n_tokens_reuse = n_reuse > 0 && n_reuse + 1 < n_from ? (int32_t) n_reuse : 0;
-                task.tokens       = std::move(tokens);
+                task.id             = rd.get_new_id();
+                task.index          = n_results;
+                task.params         = task_params;
+                task.n_score_from   = (int32_t) n_from;
+                task.n_tokens_reuse = n_reuse > 0 && n_reuse < n_from ? (int32_t) n_reuse : 0;
+                task.score_single_tokens.reserve(full.size());
+                task.child_tasks.reserve(full.size() - 1);
+                for (size_t k = 0; k < full.size(); k++) {
+                    task.score_single_tokens.push_back(full[k][n_from]);
+                    if (k > 0) {
+                        server_task stub(SERVER_TASK_TYPE_SCORE);
+                        stub.id        = rd.get_new_id();
+                        stub.id_parent = task.id;
+                        stub.index     = n_results + k;
+                        task.child_tasks.push_back(std::move(stub));
+                    }
+                }
+                task.tokens = std::move(full[0]);
+                task.tokens.keep_first(n_from);
                 own.push_back(std::move(task));
+            } else {
+                for (auto & tokens : full) {
+                    server_task task(SERVER_TASK_TYPE_SCORE);
+                    task.id           = rd.get_new_id();
+                    task.index        = n_results + own.size();
+                    task.params       = task_params;
+                    task.n_score_from = (int32_t) n_from;
+                    // a boundary at or past the shared prefix adds nothing: the shared prefix is checkpointed anyway
+                    task.n_tokens_reuse = n_reuse > 0 && n_reuse + 1 < n_from ? (int32_t) n_reuse : 0;
+                    task.tokens       = std::move(tokens);
+                    own.push_back(std::move(task));
+                }
             }
         } catch (const std::exception & e) {
             out.errors[i_item] = e.what();
@@ -8837,11 +8952,16 @@ std::vector<server_task> server_score_tasks(
         }
 
         // one result per option (its canonical tokenization); the split forms follow, listed in alternatives
-        const size_t n_canonical = out.alternatives[i_item].empty() ? own.size() : out.alternatives[i_item].size();
+        const size_t n_canonical = out.alternatives[i_item].empty() ? n_item_results : out.alternatives[i_item].size();
         for (size_t k = 0; k < n_canonical; k++) {
             out.results[i_item].push_back(n_results + k);
         }
-        n_results += own.size();
+        n_results += n_item_results;
+
+        if (own.size() == 1 && !own[0].score_single_tokens.empty()) {
+            tasks.push_back(std::move(own[0]));
+            continue;
+        }
 
         // groups of up to n_slots replies: the first computes the shared prompt prefix, the others continue from it
         for (size_t i = 0; i < own.size(); i += n_slots) {

@@ -128,3 +128,79 @@ def test_score_does_not_wait_for_a_generation_in_another_slot():
     assert finished, "the generation did not end"
     assert scored_at < finished[0], "the score waited for the generation to end"
     assert busy["log_probs"] == pytest.approx(idle["log_probs"], abs=1e-3)
+
+
+def test_single_pass_one_token_parity_and_single_prefill(monkeypatch):
+    global server
+
+    def run_suite(single_pass: str):
+        monkeypatch.setenv("NATLANG_LLAMA_SINGLE_PASS_SCORE", single_pass)
+        srv = ServerPreset.tinyllama2()
+        srv.n_slots = 2
+        srv.n_ctx = 32768
+        srv.n_batch = 512
+        srv.server_metrics = True
+        srv.start()
+        try:
+            # 6 single-token options (> n_slots=2) with open_reply=True
+            opts = ["Once", "Lily", "A", "B", "C", "D"]
+            item_single = {
+                "messages": [{"role": "system", "content": "You tell stories."},
+                             {"role": "user", "content": "Tell a story."}],
+                "continuations": opts,
+                "open_reply": True,
+            }
+            m0 = srv.make_request("GET", "/metrics").body
+            res_single = srv.make_request("POST", "/v1/natlang/score", data={"items": [item_single]})
+            assert res_single.status_code == 200, res_single.body
+            m1 = srv.make_request("GET", "/metrics").body
+
+            def metric(text, name):
+                for line in str(text).splitlines():
+                    if line.startswith(name + " "):
+                        return float(line.split()[1])
+                return 0.0
+
+            eval_tokens = metric(m1, "llamacpp:prompt_tokens_total") - metric(m0, "llamacpp:prompt_tokens_total")
+
+            # Duplicate target tokens + mixed batch (single-pass + multi-token + single-option + invalid)
+            batch_req = {
+                "items": [
+                    {**item_single, "continuations": [opts[0], opts[1], opts[0], opts[2]]},
+                    {**ITEM, "open_reply": False},
+                    {**item_single, "continuations": [opts[0]], "cache_messages": 1},
+                    {**item_single, "continuations": []},
+                ]
+            }
+            res_batch = srv.make_request("POST", "/v1/natlang/score", data=batch_req)
+            assert res_batch.status_code == 200, res_batch.body
+            return res_single.body["results"][0], res_batch.body["results"], eval_tokens
+        finally:
+            srv.stop()
+
+    fast_single, fast_batch, fast_eval = run_suite("1")
+    slow_single, slow_batch, slow_eval = run_suite("0")
+
+    assert fast_single["tokens"] == [1] * 6
+    assert set(fast_single.keys()) == set(slow_single.keys())
+    assert fast_single["prompt_tokens"] == slow_single["prompt_tokens"]
+    assert fast_single["open_reply"] is True
+    assert fast_single["log_probs"] == pytest.approx(slow_single["log_probs"], abs=1e-5)
+
+    # Single-pass evaluates only the shared prompt once (0 continuation decodes)
+    prompt_len = fast_single["prompt_tokens"] // 6 - 1
+    assert fast_eval == prompt_len
+    assert slow_eval > fast_eval
+
+    # Mixed batch matches identically
+    assert len(fast_batch) == len(slow_batch)
+    for rf, rs in zip(fast_batch, slow_batch):
+        assert set(rf.keys()) == set(rs.keys())
+        if "error" in rf:
+            assert rf["error"] == rs["error"]
+        else:
+            assert rf["tokens"] == rs["tokens"]
+            assert rf["prompt_tokens"] == rs["prompt_tokens"]
+            assert rf["log_probs"] == pytest.approx(rs["log_probs"], abs=1e-5)
+    # Duplicate target token produces identical log-prob
+    assert fast_batch[0]["log_probs"][0] == fast_batch[0]["log_probs"][2]

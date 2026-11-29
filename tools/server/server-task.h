@@ -208,6 +208,14 @@ struct server_task {
     // continues from that checkpoint even when the memory cannot be rolled back (recurrent state, sliding window)
     int32_t n_tokens_reuse = 0;
 
+    // used by SERVER_TASK_TYPE_SCORE single-pass 1-token fast path: when non-empty, `tokens` holds only the shared
+    // prompt prefix (length n_score_from) and the final prompt token's logits score every target token here in one
+    // pass. Extra result ids and indices travel through post_tasks as stub child_tasks (so both llama-server and
+    // wllama register all result slots unchanged) and are unpacked here when the single slot launches.
+    std::vector<llama_token> score_single_tokens;
+    std::vector<int>         score_single_ids;
+    std::vector<size_t>      score_single_indices;
+
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
