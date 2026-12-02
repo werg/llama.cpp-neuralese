@@ -200,10 +200,12 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/natlang/score",         ex_wrapper(routes.post_natlang_score));
     ctx_http.post("/v1/neuralese/guidance/check", ex_wrapper(routes.post_guidance_check));
     if (routes.get_neuralese_info) {
-        ctx_http.get("/v1/neuralese/info",                 ex_wrapper(routes.get_neuralese_info));
-        ctx_http.get("/v1/neuralese/native-states/:id",    ex_wrapper(routes.get_native_state));
-        ctx_http.get("/v1/neuralese/native-states/:id/meta", ex_wrapper(routes.get_native_state));
-        ctx_http.put("/v1/neuralese/native-states/:id",    ex_wrapper(routes.put_native_state));
+        ctx_http.get ("/v1/neuralese/info",                     ex_wrapper(routes.get_neuralese_info));
+        ctx_http.get ("/v1/neuralese/native-states/:id",        ex_wrapper(routes.get_native_state));
+        ctx_http.get ("/v1/neuralese/native-states/:id/meta",   ex_wrapper(routes.get_native_state));
+        ctx_http.put ("/v1/neuralese/native-states/:id",        ex_wrapper(routes.put_native_state));
+        ctx_http.post("/v1/neuralese/native-states/write-text", ex_wrapper(routes.post_native_state_write_text));
+        ctx_http.post("/v1/neuralese/native-states/capture",    ex_wrapper(routes.post_native_state_capture));
     }
     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));

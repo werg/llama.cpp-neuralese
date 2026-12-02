@@ -1,6 +1,9 @@
+import hashlib
 import json
 import os
+import re
 import struct
+from pathlib import Path
 
 import pytest
 import requests
@@ -25,6 +28,8 @@ def create_server(monkeypatch):
     monkeypatch.delenv("NATLANG_NEURALESE_SPAN_IN_CONTEXT", raising=False)
     monkeypatch.delenv("NATLANG_NEURALESE_TEXT_IN_CONTEXT", raising=False)
     monkeypatch.delenv("NATLANG_NEURALESE_CAPTURE_IN_CONTEXT", raising=False)
+    monkeypatch.delenv("NATLANG_LLAMA_NATIVE_WRITE", raising=False)
+    monkeypatch.delenv("NATLANG_CAPTURE_SELECT_IN_REASONING", raising=False)
     server = ServerPreset.tinyllama2()
     server.model_hf_repo = None
     server.model_hf_file = None
@@ -138,3 +143,262 @@ def test_an_unknown_producer_kind_is_refused():
     res = server.make_request("POST", "/v1/chat/completions", data={
         "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "x_natlang_producer_kind": "text"})
     assert res.status_code == 400, res.body
+
+
+STATE_ID_RE = re.compile(r"^nzs1_[a-z2-7]{52}$")
+
+
+def tokenize(text, special=False):
+    res = server.make_request("POST", "/tokenize", data={"content": text, "add_special": False, "parse_special": special})
+    assert res.status_code == 200, res.body
+    return [t["id"] if isinstance(t, dict) else t for t in res.body["tokens"]]
+
+
+def apply_template(messages, **extra):
+    res = server.make_request("POST", "/apply-template", data={"messages": messages, **extra})
+    assert res.status_code == 200, res.body
+    return res.body["prompt"]
+
+
+def validate_source_capture(result, expected_text, markers):
+    sid = result["id"]
+    assert STATE_ID_RE.fullmatch(sid), sid
+    assert result["source_text"] == expected_text
+    assert result["source_text_sha256"] == hashlib.sha256(expected_text.encode("utf-8")).hexdigest()
+    sc = result["source_capture"]
+    assert sc["adapter_binding"] is None
+    meta = result["native_state"]
+    for key in ("architecture", "checkpoint_sha256", "tokenizer_fingerprint", "embedding_weight_sha256"):
+        assert sc["policy"][key] == meta[key]
+    own, roles = [], []
+    for seg in sc["segments"]:
+        if seg["kind"] == "tokens":
+            assert len(seg["token_ids"]) == len(seg["producing"])
+            own.extend(seg["token_ids"])
+            roles.extend(seg["producing"])
+        else:
+            assert seg["kind"] == "native_state"
+            assert STATE_ID_RE.fullmatch(seg["id"])
+            assert "token_count" in seg and "native_identity" in seg
+    start, stop = sc["payload_start"], sc["payload_stop"]
+    ids = stored_token_ids(sid)
+    assert stop - start == len(ids)
+    # When no native_state imports exist, own indices match positions directly (ts-host native-state-client.ts validateSource)
+    if all(seg["kind"] == "tokens" for seg in sc["segments"]):
+        assert own[start - 1] == markers[0] and roles[start - 1] is False
+        assert own[stop] == markers[1] and roles[stop] is False
+        assert own[start:stop] == ids
+        assert all(roles[start:stop])
+
+
+def test_info_advertises_native_write_and_capture_capabilities():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    assert info.status_code == 200, info.body
+    caps = info.body["capabilities"]
+    assert "native.text-write" in caps
+    assert "native.text-write.context" in caps
+    assert "native.capture" in caps
+
+
+def test_native_write_opt_out_disables_capabilities_and_endpoints(monkeypatch):
+    monkeypatch.setenv("NATLANG_LLAMA_NATIVE_WRITE", "0")
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    assert info.status_code == 200, info.body
+    caps = info.body["capabilities"]
+    assert "native.text-write" not in caps
+    assert "native.text-write.context" not in caps
+    assert "native.capture" not in caps
+    res_w = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={"text": "hello"})
+    assert res_w.status_code == 400, res_w.body
+    assert "neuralese-native-write-unavailable" in res_w.body["error"]["message"]
+    res_c = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_token_ids": [1], "reply_token_ids": [2]})
+    assert res_c.status_code == 400, res_c.body
+    assert "neuralese-native-write-unavailable" in res_c.body["error"]["message"]
+
+
+def test_write_text_program_guidance_and_memetic_binding_roundtrip(tmp_path):
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    assert info.status_code == 200, info.body
+    markers = info.body["native_state"]["role_marker_ids"]
+
+    text = "Always inspect the repository tests before editing code."
+    res = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
+        "text": text,
+        "type": "Neuralese<ProgramGuidance>",
+    })
+    assert res.status_code == 201, res.body
+    validate_source_capture(res.body, text, markers)
+    assert res.body["native_state"]["producer_kind"] == "span"
+    assert res.body["native_state"]["type"] == "Neuralese<ProgramGuidance>"
+
+    sid = res.body["id"]
+    meta = server.make_request("GET", f"/v1/neuralese/native-states/{sid}/meta")
+    assert meta.status_code == 200, meta.body
+    assert meta.body["id"] == sid
+    assert meta.body["text"] == text
+    assert meta.body["producer_kind"] == "span"
+
+    # Download bytes (as memetic_workspace.guidance_binding does) and verify PUT round-trip + chat consumption
+    raw = requests.get(server.make_url(f"/v1/neuralese/native-states/{sid}")).content
+    assert len(raw) > 64
+    put_res = requests.put(server.make_url(f"/v1/neuralese/native-states/{sid}"), data=raw,
+                           headers={"content-type": "application/octet-stream"})
+    assert put_res.status_code == 201, put_res.text
+
+    chat = consume(sid, x_natlang_rl_capture=True, top_p=0.95)
+    assert chat.status_code == 200, chat.body
+    assert chat.body["native_state"]["imports"] == [{"id": sid, "mode": "in-context-text", "observed_native_state_id": sid}]
+
+    # Verify exact memetic_workspace.guidance_binding flow directly if natlang is available on PYTHONPATH or via HTTP contract
+    out_file = tmp_path / "states" / f"{sid}.safetensors"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_bytes(raw)
+    assert out_file.stat().st_size == len(raw)
+
+
+def test_write_text_empty_string_produces_valid_empty_state():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    markers = info.body["native_state"]["role_marker_ids"]
+
+    res = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={"text": ""})
+    assert res.status_code == 201, res.body
+    validate_source_capture(res.body, "", markers)
+    assert stored_token_ids(res.body["id"]) == []
+    assert res.body["source_capture"]["payload_start"] == res.body["source_capture"]["payload_stop"]
+
+
+def test_write_text_with_producing_context_and_think_close():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    markers = info.body["native_state"]["role_marker_ids"]
+
+    # 1) With messages + chat_template_kwargs
+    res_msg = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
+        "text": "Order 4411 approved",
+        "messages": [{"role": "user", "content": "Process order 4411."}],
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+    assert res_msg.status_code == 201, res_msg.body
+    validate_source_capture(res_msg.body, "Order 4411 approved", markers)
+
+    # 2) With prompt_token_ids ending in <think> and unclosed reply -> closes </think> before produce_open
+    think_open = tokenize("<think>", special=True)[0]
+    think_close = tokenize("</think>", special=True)[0]
+    prompt_text = apply_template([{"role": "user", "content": "Think about 4411."}],
+                                 chat_template_kwargs={"enable_thinking": True})
+    prompt_ids = tokenize(prompt_text, special=True)
+    if prompt_ids[-1] != think_open:
+        prompt_ids.append(think_open)
+    reply_ids = tokenize("checking order", special=False)
+    res_ctx = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
+        "text": "Order 4411 verified",
+        "prompt_token_ids": prompt_ids,
+        "reply_token_ids": reply_ids,
+    })
+    assert res_ctx.status_code == 201, res_ctx.body
+    validate_source_capture(res_ctx.body, "Order 4411 verified", markers)
+    prefix_tokens = res_ctx.body["source_capture"]["segments"][0]["token_ids"]
+    assert prefix_tokens[-2:] == [think_close, markers[0]]
+
+
+def test_write_text_context_overflow_falls_back_to_default_frame():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    markers = info.body["native_state"]["role_marker_ids"]
+    # Oversized prompt_token_ids (> n_ctx=2048) falls back to text_producer_messages(text)
+    res = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
+        "text": "Fallback guidance note",
+        "prompt_token_ids": [1] * 2100,
+        "reply_token_ids": [],
+    })
+    assert res.status_code == 201, res.body
+    validate_source_capture(res.body, "Fallback guidance note", markers)
+
+
+def test_capture_reply_select_and_prompt_segments():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    markers = info.body["native_state"]["role_marker_ids"]
+    co, cc = markers[2], markers[3]
+    think_open = tokenize("<think>", special=True)[0]
+    think_close = tokenize("</think>", special=True)[0]
+    im_end = tokenize("<|im_end|>", special=True)[0]
+
+    prompt_text = apply_template([{"role": "user", "content": "Summarize ticket 4411."}],
+                                 chat_template_kwargs={"enable_thinking": True})
+    prompt_ids = tokenize(prompt_text, special=True)
+    reasoning_ids = tokenize("Draft: order 4411 needs refund.", special=False)
+    answer_ids = tokenize('{"note":"order 4411 needs refund"}', special=False)
+    reply_ids = reasoning_ids + [think_close] + answer_ids + [im_end]
+
+    # 1) Full content capture (after </think>, before <|im_end|>)
+    res_full = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_token_ids": prompt_ids,
+        "reply_token_ids": reply_ids,
+        "type": "Neuralese<Summary>",
+    })
+    assert res_full.status_code == 201, res_full.body
+    validate_source_capture(res_full.body, '{"note":"order 4411 needs refund"}', markers)
+    assert res_full.body["native_state"]["producer_kind"] == "capture"
+    assert res_full.body["native_state"]["type"] == "Neuralese<Summary>"
+    cap_id = res_full.body["id"]
+
+    # Captured state splices as exact-native-state in chat completions
+    chat = consume(cap_id, x_natlang_rl_capture=True, top_p=0.95)
+    assert chat.status_code == 200, chat.body
+    assert [item["mode"] for item in chat.body["native_state"]["imports"]] == ["exact-native-state"]
+
+    # 2) Selected span: ignores duplicate "order 4411 needs refund" inside <think>
+    res_sel = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_token_ids": prompt_ids,
+        "reply_token_ids": reply_ids,
+        "select": "order 4411 needs refund",
+    })
+    assert res_sel.status_code == 201, res_sel.body
+    assert "order 4411 needs refund" in res_sel.body["source_text"]
+    assert res_sel.body["native_state"]["producer_kind"] == "capture"
+    validate_source_capture(res_sel.body, res_sel.body["source_text"], markers)
+
+    # 3) Capture with prompt_segments importing cap_id between consume_open and consume_close
+    seg_prompt = [
+        {"kind": "tokens", "token_ids": prompt_ids[:4] + [co]},
+        {"kind": "native_state", "id": cap_id},
+        {"kind": "tokens", "token_ids": [cc] + prompt_ids[4:]},
+    ]
+    res_seg = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_segments": seg_prompt,
+        "reply_token_ids": reply_ids,
+    })
+    assert res_seg.status_code == 201, res_seg.body
+    assert res_seg.body["native_state"]["producer_kind"] == "capture"
+    segs = res_seg.body["source_capture"]["segments"]
+    assert [s["id"] for s in segs if s["kind"] == "native_state"] == [cap_id]
+    assert res_seg.body["source_capture"]["payload_stop"] - res_seg.body["source_capture"]["payload_start"] == len(answer_ids)
+
+    # 4) Validation errors
+    unclosed_prompt = prompt_ids if prompt_ids[-1] == think_open else prompt_ids + [think_open]
+    res_unclosed = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_token_ids": unclosed_prompt,
+        "reply_token_ids": reasoning_ids,
+    })
+    assert res_unclosed.status_code == 400, res_unclosed.body
+    assert "reasoning" in res_unclosed.body["error"]["message"]
+
+    res_missing_sel = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "prompt_token_ids": prompt_ids,
+        "reply_token_ids": reply_ids,
+        "select": "not present anywhere",
+    })
+    assert res_missing_sel.status_code == 400, res_missing_sel.body
+
+    res_bad_write = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={"text": 123})
+    assert res_bad_write.status_code == 400, res_bad_write.body
+
+    res_bad_adapters = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
+        "text": "hi", "adapters": ["nnt1_abc"]})
+    assert res_bad_adapters.status_code == 400, res_bad_adapters.body

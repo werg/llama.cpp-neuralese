@@ -506,3 +506,21 @@ std::string native_state_read_file(const std::string & path) {
     body << in.rdbuf();
     return body.str();
 }
+
+std::string native_state_sha256_hex(const std::string & data) {
+    sha256_t ctx;
+    sha256_init(&ctx);
+    if (!data.empty()) {
+        sha256_update(&ctx, (const unsigned char *) data.data(), data.size());
+    }
+    unsigned char digest[SHA256_DIGEST_SIZE];
+    sha256_final(&ctx, digest);
+    static const char * hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(SHA256_DIGEST_SIZE * 2);
+    for (unsigned char c : digest) {
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0xf]);
+    }
+    return out;
+}

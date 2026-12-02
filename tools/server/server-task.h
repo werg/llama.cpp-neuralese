@@ -35,6 +35,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_NATIVE_STATE_REGISTER, // register a stored native state's span with the context
+    SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE,  // produce & store a native state from forced prefix + producing span (write-text / capture)
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -283,6 +284,14 @@ struct server_task {
     // The one native-state put of the HTTP route (PUT /v1/neuralese/native-states/:id) and embedders (wllama).
     std::string native_state_id;
     std::string native_state_body;
+
+    // used by SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE (POST /v1/neuralese/native-states/{write-text,capture} and wllama):
+    // tokens[0 .. native_capture_span_start - 1] is the ordinary prefix ending in produce_open;
+    // tokens[native_capture_span_start .. n_tokens - 1] is the producing span (may be empty for write-text "").
+    int32_t                    native_capture_span_start = 0;
+    std::optional<std::string> native_capture_text;       // exact supplied text (write-text); nullopt detokenizes span (capture)
+    std::optional<std::string> native_capture_value_type; // optional "type" field added to returned native_state meta
+    json                       native_capture_segments;   // prefix segments for source_capture
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -756,6 +765,11 @@ struct server_task_result_native_register : server_task_result {
     std::string mode; // the consumption mode the state now has
     json        meta; // GET .../meta of the state: {"id": ..., **metadata}
     virtual json to_json() override;
+};
+
+struct server_task_result_native_capture : server_task_result {
+    json data; // write-text / capture response: {id, native_state, source_text, source_capture, source_text_sha256}
+    virtual json to_json() override { return data; }
 };
 
 struct server_prompt {

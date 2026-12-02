@@ -51,6 +51,12 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // logits rows reserved per batch for the scored positions of SERVER_TASK_TYPE_SCORE tasks
 constexpr int32_t SERVER_N_SCORE_OUTPUTS = 64;
 
+// opt-out switch for direct native.text-write / native.capture server endpoints (default on when native_produces)
+static bool native_write_enabled() {
+    const char * value = std::getenv("NATLANG_LLAMA_NATIVE_WRITE");
+    return value == nullptr || std::string(value) != "0";
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1174,6 +1180,56 @@ public:
         metrics.reset_bucket();
     }
 
+    // shared /v1/neuralese/info JSON builder (used by HTTP route and wllama)
+    json get_neuralese_info(bool include_rl_binding = true) const {
+        const auto & reg = *native_registry;
+        json native = json::object();
+        native["enabled"] = !reg.identity.empty();
+        if (!reg.identity.empty()) {
+            native["format"]            = "neuralese.native-state/1";
+            native["consumption_modes"] = json::array({ "exact-native-state", "best-effort-text-retokenization", "in-context-text" });
+            native["architecture"]            = reg.identity.architecture;
+            native["checkpoint_sha256"]       = reg.identity.checkpoint_sha256;
+            native["tokenizer_fingerprint"]   = reg.identity.tokenizer_fingerprint;
+            native["embedding_weight_sha256"] = reg.identity.embedding_weight_sha256;
+            native["production"]              = native_produces;
+            native["role_marker_ids"] = json::array({ native_markers.produce_open, native_markers.produce_close,
+                                                      reg.consume_open, reg.consume_close });
+        }
+        json caps = json::array({ "chat", "guidance", "guidance.check", "score", "store", "store.native-state" });
+        json info = json::object();
+        if (native_produces) {
+            // an RL actor (server-rl-capture.h): captured rollouts, structural recording and marker-failure recovery
+            caps.push_back("rl.capture");
+            caps.push_back("native.protocol-recovery");
+            caps.push_back("native.producer-kind.capture"); // x_natlang_producer_kind: "capture"
+            if (native_write_enabled()) {
+                caps.push_back("native.text-write");
+                caps.push_back("native.text-write.context");
+                caps.push_back("native.capture");
+            }
+            if (include_rl_binding) {
+                info["rl_policy_binding"] = {
+                    { "schema", "natlang.rl-policy-binding/2" },
+                    { "checkpoint_sha256", reg.identity.checkpoint_sha256 },
+                    { "communication", "native-state" },
+                    { "native_identity", json::parse(reg.identity.to_json().dump()) },
+                    { "actor_export", rl_binding().first.to_json() },
+                    { "actor_runtime", rl_binding().second },
+                };
+            }
+        }
+        info["dialects"]     = json::array({ "native-state/" + (reg.identity.empty() ? std::string("none") : reg.identity.architecture) });
+        info["width"]        = llama_model_n_embd(model_tgt);
+        info["context"]      = reg.context;
+        info["stream"]       = false;
+        info["grad"]         = false;
+        info["server"]       = "llama.cpp";
+        info["native_state"] = native;
+        info["capabilities"] = caps;
+        return info;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -2148,6 +2204,14 @@ private:
             }
         }
 
+        if (task.type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE) {
+            if (!native_produces || !native_write_enabled()) {
+                send_error(task, "neuralese-native-write-unavailable: native state production is not available on this server",
+                           ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+        }
+
         if (task.params.rl.trace()) {
             if (!native_produces) {
                 send_error(task, "native-rl-policy-unavailable: captured rollouts need a natlang GGUF with its native identity "
@@ -2393,7 +2457,9 @@ private:
     }
 
     // the captured state of a slot's finished producer span as a stored, registered native state; returns its ID
-    std::string native_store_produced(server_slot & slot) {
+    std::string native_store_produced(server_slot & slot,
+                                      const std::optional<std::string> & text_override = std::nullopt,
+                                      bool detokenize_special = false) {
         // an empty span (produce-close right after produce-open) is an empty state, as the reference engine stores it
         const int32_t n = (int32_t) slot.native_span.size();
         if (llama_state_capture_n_tokens(ctx_tgt, slot.id) != n) {
@@ -2456,10 +2522,15 @@ private:
             put(prefix + "gated_inputs", "F32", { n, wc }, rows.data(), rows.size() * sizeof(float));
             kinds.push_back("finite_convolution");
         }
-        // the text as the model wrote it; invalid UTF-8 (a span ending inside a character) becomes U+FFFD
-        const std::string raw_text = common_detokenize(ctx_tgt, slot.native_span, false);
-        const std::string text = nlohmann::json::parse(
-            nlohmann::json(raw_text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)).get<std::string>();
+        // the text as supplied (write-text) or as the model wrote it (span/capture; invalid UTF-8 becomes U+FFFD)
+        std::string text;
+        if (text_override.has_value()) {
+            text = *text_override;
+        } else {
+            const std::string raw_text = common_detokenize(ctx_tgt, slot.native_span, detokenize_special);
+            text = nlohmann::json::parse(
+                nlohmann::json(raw_text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)).get<std::string>();
+        }
         const native_identity & identity = native_registry->identity;
         block.metadata = { { "schema", "neuralese.native-state/1" }, { "text", text },
             { "architecture", identity.architecture }, { "tokenizer_fingerprint", identity.tokenizer_fingerprint },
@@ -2474,6 +2545,54 @@ private:
         native_registry->store.put(id, body, std::move(block));
         slot.native_blocks.push_back(json::parse(meta.dump()));
         return id;
+    }
+
+    // finalize a SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE task (write-text / capture): store its captured span and send
+    // the exact response contract of natlang serve/engine.py `_capture_result`
+    void send_native_capture(server_slot & slot) {
+        try {
+            const std::string id = native_store_produced(slot, slot.task->native_capture_text, /* detokenize_special = */ true);
+            const auto found = native_registry->store.get(id);
+            if (!found) {
+                throw std::runtime_error("stored native state disappeared from registry");
+            }
+            json meta = json::parse(native_state_meta(id, found->block).dump());
+            if (slot.task->native_capture_value_type.has_value()) {
+                meta["type"] = *slot.task->native_capture_value_type;
+            }
+            const std::string source_text = found->block.text();
+            json segments = slot.task->native_capture_segments.is_array() ? slot.task->native_capture_segments : json::array();
+            json span_ids = json::array();
+            json span_prod = json::array();
+            for (const llama_token tok : slot.native_span) {
+                span_ids.push_back(tok);
+                span_prod.push_back(true);
+            }
+            segments.push_back({ { "kind", "tokens" }, { "token_ids", span_ids }, { "producing", span_prod } });
+            segments.push_back({ { "kind", "tokens" }, { "token_ids", json::array({ native_markers.produce_close }) },
+                                 { "producing", json::array({ false }) } });
+            const int32_t payload_start = slot.task->native_capture_span_start;
+            const int32_t payload_stop  = payload_start + (int32_t) slot.native_span.size();
+            auto res = std::make_unique<server_task_result_native_capture>();
+            res->id    = slot.task->id;
+            res->index = slot.task->index;
+            res->data  = {
+                { "id", id },
+                { "native_state", meta },
+                { "source_text", source_text },
+                { "source_capture", {
+                    { "policy", json::parse(native_registry->identity.to_json().dump()) },
+                    { "segments", segments },
+                    { "payload_start", payload_start },
+                    { "payload_stop", payload_stop },
+                    { "adapter_binding", nullptr },
+                } },
+                { "source_text_sha256", native_state_sha256_hex(source_text) },
+            };
+            queue_results.send(std::move(res));
+        } catch (const std::exception & e) {
+            send_error(slot, std::string("neuralese-bad-native-state: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
+        }
     }
 
     // register a stored state of this server's identity as a virtual span (main thread)
@@ -3858,6 +3977,7 @@ private:
             case SERVER_TASK_TYPE_TTS:
             case SERVER_TASK_TYPE_DECISION:
             case SERVER_TASK_TYPE_SCORE:
+            case SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE:
                 {
                     if (task.need_sampling() && !decision.can_generate()) {
                         send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
@@ -5112,6 +5232,15 @@ private:
                                     n_past = std::min(n_past, slot.task->n_score_from - 1);
                                 }
 
+                                // a native capture must always decode its producing span with producing=true
+                                // (and for an empty span, at least the final produce_open token)
+                                if (slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE) {
+                                    const int32_t cap = slot.task->native_capture_span_start == slot.task->n_tokens()
+                                        ? std::max(0, slot.task->native_capture_span_start - 1)
+                                        : slot.task->native_capture_span_start;
+                                    n_past = std::min(n_past, cap);
+                                }
+
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
@@ -5256,10 +5385,13 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-                                            // a score continues at pos_max + 1 (cannot step back on recurrent state),
+                                            // a score or native capture continues at pos_max + 1 (cannot step back on recurrent state),
                                             // so a checkpoint with pos_max == pos_next already baked in pos_next
-                                            if (slot.task->type == SERVER_TASK_TYPE_SCORE ? cur.pos_max >= pos_next
-                                                                                          : cur.pos_max > pos_next) {
+                                            const bool cont_after_ckpt =
+                                                slot.task->type == SERVER_TASK_TYPE_SCORE ||
+                                                slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE;
+                                            if (cont_after_ckpt ? cur.pos_max >= pos_next
+                                                                : cur.pos_max > pos_next) {
                                                 return false;
                                             }
                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -5285,10 +5417,12 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
-                                        // A score never evaluates its prefix again (n_past stops before the first scored token), so it
-                                        // continues after the checkpoint: a recurrent state cannot step back to re-evaluate its last token.
-                                        const llama_pos pos_cont = slot.task->type == SERVER_TASK_TYPE_SCORE ? it->pos_max + 1
-                                                                                                             : std::max(it->pos_min + 1, it->pos_max);
+                                        // A score or native capture continues after the checkpoint: a recurrent state cannot step back to re-evaluate its last token.
+                                        const bool cont_after_ckpt =
+                                            slot.task->type == SERVER_TASK_TYPE_SCORE ||
+                                            slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE;
+                                        const llama_pos pos_cont = cont_after_ckpt ? it->pos_max + 1
+                                                                                   : std::max(it->pos_min + 1, it->pos_max);
                                         pos_next = std::min(pos_next, pos_cont);
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
@@ -5494,8 +5628,32 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    if (slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE) {
+                        do_checkpoint = false;
+                        if (slot.prompt.n_tokens() < slot.task->native_capture_span_start) {
+                            llama_set_seq_producing(ctx_tgt, slot.id, false);
+                        } else if (batch.size() < n_batch) {
+                            if (!slot.native_producing) {
+                                slot.native_producing = true;
+                                slot.native_produced  = true;
+                                slot.native_span.clear();
+                                slot.native_span_pos0 = slot.prompt.tokens.pos_next();
+                                llama_state_capture_clear(ctx_tgt, slot.id);
+                            }
+                            llama_set_seq_producing(ctx_tgt, slot.id, true);
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                        // stop at the prefix/span boundary of a native capture so prefix runs with producing=false
+                        // and the next batch runs the span with producing=true
+                        if (slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE &&
+                                !slot.native_producing &&
+                                slot.prompt.n_tokens() == slot.task->native_capture_span_start) {
+                            break;
+                        }
+
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5544,6 +5702,9 @@ private:
                             batch.set_decision_order(batch.size() - 1, slot.task->decision.order[slot.prompt.n_tokens()]);
                         }
                         slot.prompt.tokens.push_back(cur_tok);
+                        if (slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE && slot.native_producing) {
+                            slot.native_span.push_back(cur_tok);
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5925,6 +6086,17 @@ private:
 
                 if (slot.task->type == SERVER_TASK_TYPE_SCORE) {
                     send_score(slot);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
+
+                if (slot.task->type == SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE) {
+                    llama_set_seq_producing(ctx_tgt, slot.id, false);
+                    slot.native_producing = false;
+                    send_native_capture(slot);
+                    llama_state_capture_clear(ctx_tgt, slot.id);
+                    slot.native_span.clear();
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -6342,6 +6514,10 @@ std::shared_ptr<const native_state_store::entry> server_context::get_native_stat
     return impl->native_registry->store.get(id);
 }
 
+json server_context::get_neuralese_info(bool include_rl_binding) const {
+    return impl->get_neuralese_info(include_rl_binding);
+}
+
 server_context_meta server_context::get_meta() const {
     auto bos_id = llama_vocab_bos(impl->vocab);
     auto eos_id = llama_vocab_eos(impl->vocab);
@@ -6371,6 +6547,9 @@ server_context_meta server_context::get_meta() const {
         /* chat_params             */ impl->chat_params,
         /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
         /* native_states           */ *impl->native_registry,
+        /* native_produces         */ impl->native_produces,
+        /* native_produce_open     */ impl->native_markers.produce_open,
+        /* native_produce_close    */ impl->native_markers.produce_close,
 
         /* bos_token_str           */ bos_token_str,
         /* eos_token_str           */ eos_token_str,
@@ -7920,46 +8099,49 @@ void server_routes::init_routes() {
     // natlang native states (server-native-state.h): what this server declares, and the content-addressed store
     this->get_neuralese_info = [this](const server_http_req &) {
         auto res = create_response(true);
-        const auto & reg = *ctx_server.native_registry;
-        json native = json::object();
-        native["enabled"] = !reg.identity.empty();
-        if (!reg.identity.empty()) {
-            native["format"]            = "neuralese.native-state/1";
-            native["consumption_modes"] = json::array({ "exact-native-state", "best-effort-text-retokenization", "in-context-text" });
-            native["architecture"]            = reg.identity.architecture;
-            native["checkpoint_sha256"]       = reg.identity.checkpoint_sha256;
-            native["tokenizer_fingerprint"]   = reg.identity.tokenizer_fingerprint;
-            native["embedding_weight_sha256"] = reg.identity.embedding_weight_sha256;
-            native["production"]              = ctx_server.native_produces;
-            native["role_marker_ids"] = json::array({ ctx_server.native_markers.produce_open, ctx_server.native_markers.produce_close,
-                                                      reg.consume_open, reg.consume_close });
-        }
-        json caps = json::array({ "chat", "guidance", "guidance.check", "score", "store", "store.native-state" });
-        json info = json::object();
-        if (ctx_server.native_produces) {
-            // an RL actor (server-rl-capture.h): captured rollouts, structural recording and marker-failure recovery
-            caps.push_back("rl.capture");
-            caps.push_back("native.protocol-recovery");
-            caps.push_back("native.producer-kind.capture"); // x_natlang_producer_kind: "capture"
-            info["rl_policy_binding"] = {
-                { "schema", "natlang.rl-policy-binding/2" },
-                { "checkpoint_sha256", reg.identity.checkpoint_sha256 },
-                { "communication", "native-state" },
-                { "native_identity", json::parse(reg.identity.to_json().dump()) },
-                { "actor_export", ctx_server.rl_binding().first.to_json() },
-                { "actor_runtime", ctx_server.rl_binding().second },
-            };
-        }
-        info["dialects"]     = json::array({ "native-state/" + (reg.identity.empty() ? std::string("none") : reg.identity.architecture) });
-        info["width"]        = llama_model_n_embd(ctx_server.model_tgt);
-        info["context"]      = reg.context;
-        info["stream"]       = false;
-        info["grad"]         = false;
-        info["server"]       = "llama.cpp";
-        info["native_state"] = native;
-        info["capabilities"] = caps;
-        res->ok(info);
+        res->ok(ctx_server.get_neuralese_info(/* include_rl_binding = */ true));
         return res;
+    };
+
+    auto handle_native_capture = [this](const server_http_req & req, bool is_write_text) {
+        auto res = create_response();
+        server_task task;
+        auto & rd = res->rd;
+        try {
+            const json body = json::parse(req.body.empty() ? "{}" : req.body);
+            task = is_write_text
+                ? server_native_write_text_task(*meta, ctx_server.vocab, body, rd)
+                : server_native_capture_task(*meta, ctx_server.vocab, body, rd);
+        } catch (const std::invalid_argument & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        } catch (const common_json_error & e) {
+            res->error(format_error_response(std::string("neuralese-bad-native-state: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        } catch (const std::exception & e) {
+            res->error(format_error_response(std::string("neuralese-bad-native-state: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        rd.post_task(std::move(task));
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        res->status = 201;
+        return res;
+    };
+
+    this->post_native_state_write_text = [handle_native_capture](const server_http_req & req) {
+        return handle_native_capture(req, /* is_write_text = */ true);
+    };
+
+    this->post_native_state_capture = [handle_native_capture](const server_http_req & req) {
+        return handle_native_capture(req, /* is_write_text = */ false);
     };
 
     this->get_native_state = [this](const server_http_req & req) {
@@ -9035,4 +9217,524 @@ json server_score_response(const server_score_batch & batch) {
         results.push_back(result);
     }
     return json { { "results", results } };
+}
+
+//
+// natlang native state write-text & capture (shared by llama-server and wllama)
+//
+
+namespace {
+
+static llama_token single_special_token(const llama_vocab * vocab, const std::string & text) {
+    const llama_tokens ids = common_tokenize(vocab, text, /* add_special = */ false, /* parse_special = */ true);
+    return ids.size() == 1 ? ids[0] : LLAMA_TOKEN_NULL;
+}
+
+static llama_tokens parse_token_id_array(const json & value, int32_t n_vocab, const std::string & error_msg) {
+    if (!value.is_array()) {
+        throw std::invalid_argument(error_msg);
+    }
+    llama_tokens out;
+    out.reserve(value.size());
+    for (const auto & item : value) {
+        if (item.is_boolean() || !item.is_number_integer()) {
+            throw std::invalid_argument(error_msg);
+        }
+        const int64_t tok = item.get<int64_t>();
+        if (tok < 0 || tok >= n_vocab) {
+            throw std::invalid_argument(error_msg);
+        }
+        out.push_back((llama_token) tok);
+    }
+    return out;
+}
+
+static void check_native_write_available(const server_context_meta & meta) {
+    if (!meta.native_produces || !native_write_enabled()) {
+        throw std::invalid_argument("neuralese-native-write-unavailable: native state production is not available on this server");
+    }
+    if (meta.native_produce_open == LLAMA_TOKEN_NULL || meta.native_produce_close == LLAMA_TOKEN_NULL) {
+        throw std::invalid_argument("neuralese-native-write-unavailable: server declares no native produce markers");
+    }
+}
+
+static void check_optional_adapters(const json & body) {
+    if (!body.contains("adapters") || body.at("adapters").is_null()) {
+        return;
+    }
+    const json & adapters = body.at("adapters");
+    if (!adapters.is_array() || !adapters.empty()) {
+        throw std::invalid_argument("neuralese-native-adapter-invalid: per-request native adapters are not supported on llama-server");
+    }
+}
+
+static std::optional<std::string> parse_optional_value_type(const json & body) {
+    if (!body.contains("type") || body.at("type").is_null()) {
+        return std::nullopt;
+    }
+    if (!body.at("type").is_string()) {
+        throw std::invalid_argument("neuralese-bad-native-state: type must be a string");
+    }
+    return body.at("type").get<std::string>();
+}
+
+static bool is_role_marker(const server_context_meta & meta, llama_token tok) {
+    return tok == meta.native_produce_open ||
+           tok == meta.native_produce_close ||
+           tok == meta.native_states.consume_open ||
+           tok == meta.native_states.consume_close;
+}
+
+static bool prompt_opened_think(const llama_vocab * vocab, const llama_tokens & prompt_tokens, int32_t n_vocab, llama_token think_open) {
+    llama_tokens tail;
+    for (auto it = prompt_tokens.rbegin(); it != prompt_tokens.rend() && tail.size() < 16; ++it) {
+        if (*it >= 0 && *it < n_vocab) {
+            tail.push_back(*it);
+        }
+    }
+    if (tail.empty()) {
+        return false;
+    }
+    std::reverse(tail.begin(), tail.end());
+    if (think_open != LLAMA_TOKEN_NULL && tail.back() == think_open) {
+        return true;
+    }
+    std::string decoded = common_detokenize(vocab, tail, /* special = */ true);
+    while (!decoded.empty() && std::isspace((unsigned char) decoded.back())) {
+        decoded.pop_back();
+    }
+    static const std::string tag = "<think>";
+    return decoded.size() >= tag.size() && decoded.compare(decoded.size() - tag.size(), tag.size(), tag) == 0;
+}
+
+static std::pair<size_t, size_t> select_span_tokens(const llama_vocab * vocab, const llama_tokens & sub, const std::string & text) {
+    if (text.empty()) {
+        throw std::invalid_argument("neuralese-native-capture: capture select must be nonempty text");
+    }
+    std::vector<size_t> ends(sub.size());
+    for (size_t i = 0; i < sub.size(); ++i) {
+        llama_tokens slice(sub.begin(), sub.begin() + (ptrdiff_t) (i + 1));
+        ends[i] = common_detokenize(vocab, slice, /* special = */ true).size();
+    }
+    const std::string whole = sub.empty() ? std::string() : common_detokenize(vocab, sub, /* special = */ true);
+    const std::string quoted = nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::strict);
+    const std::string escaped = quoted.size() >= 2 ? quoted.substr(1, quoted.size() - 2) : text;
+    std::vector<std::string> spellings = { text };
+    if (escaped != text) {
+        spellings.push_back(escaped);
+    }
+    for (const auto & spelling : spellings) {
+        if (spelling.empty()) {
+            continue;
+        }
+        const size_t first = whole.find(spelling);
+        if (first == std::string::npos || whole.find(spelling, first + 1) != std::string::npos) {
+            continue;
+        }
+        const size_t last_byte = first + spelling.size();
+        size_t rel_start = sub.size(), rel_end = sub.size();
+        for (size_t i = 0; i < ends.size(); ++i) {
+            if (rel_start == sub.size() && ends[i] > first) {
+                rel_start = i;
+            }
+            if (ends[i] >= last_byte) {
+                rel_end = i + 1;
+                break;
+            }
+        }
+        if (rel_start < rel_end && rel_end <= sub.size()) {
+            return { rel_start, rel_end };
+        }
+    }
+    throw std::invalid_argument("neuralese-native-capture: the selected text does not occur exactly once in the reply");
+}
+
+static void parse_prompt_segments(
+        const server_context_meta & meta,
+        int32_t n_vocab,
+        const json & segments,
+        llama_tokens & prompt_tokens,
+        json & native_imports,
+        std::unordered_set<size_t> & import_bounds) {
+    if (!segments.is_array()) {
+        throw std::invalid_argument("neuralese-native-capture: give the prompt as token ids or as segments, not both");
+    }
+    std::vector<size_t> close_positions;
+    for (const auto & seg : segments) {
+        if (!seg.is_object() || !seg.contains("kind") || !seg.at("kind").is_string()) {
+            throw std::invalid_argument("neuralese-native-capture: prompt segments are tokens or native_state imports");
+        }
+        const std::string kind = seg.at("kind").get<std::string>();
+        if (kind == "tokens") {
+            if (!seg.contains("token_ids")) {
+                throw std::invalid_argument("neuralese-native-capture: a token segment needs token ids");
+            }
+            const llama_tokens ids = parse_token_id_array(seg.at("token_ids"), n_vocab,
+                                                          "neuralese-native-capture: a token segment needs token ids");
+            prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
+        } else if (kind == "native_state" && seg.contains("id") && seg.at("id").is_string()) {
+            if (prompt_tokens.empty() || prompt_tokens.back() != meta.native_states.consume_open) {
+                throw std::invalid_argument("neuralese-native-capture: an imported state follows a consume_open token");
+            }
+            const std::string id = seg.at("id").get<std::string>();
+            const auto found = meta.native_states.store.get(id);
+            if (!found) {
+                throw std::invalid_argument("neuralese-unknown-native-state: " + id + " is not in this server's store; PUT it first");
+            }
+            const llama_token first = meta.native_states.store.span(id);
+            const bool exact = found->block.identity() == meta.native_states.identity &&
+                               (found->block.n_tokens() == 0 || first != LLAMA_TOKEN_NULL);
+            if (!exact) {
+                throw std::invalid_argument("neuralese-native-capture: a captured prompt imports only this model's exact native state");
+            }
+            import_bounds.insert(prompt_tokens.size() - 1);
+            for (int64_t i = 0; i < found->block.n_tokens(); ++i) {
+                prompt_tokens.push_back(first + (llama_token) i);
+            }
+            close_positions.push_back(prompt_tokens.size());
+            native_imports.push_back({ { "id", id }, { "mode", "exact-native-state" }, { "observed_native_state_id", id } });
+        } else {
+            throw std::invalid_argument("neuralese-native-capture: prompt segments are tokens or native_state imports");
+        }
+    }
+    for (const size_t pos : close_positions) {
+        if (pos >= prompt_tokens.size() || prompt_tokens[pos] != meta.native_states.consume_close) {
+            throw std::invalid_argument("neuralese-native-capture: an imported state is followed by a consume_close token");
+        }
+        import_bounds.insert(pos);
+    }
+}
+
+static void render_messages_for_write(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const json & messages,
+        const json * tools,
+        const json * chat_template_kwargs,
+        llama_tokens & prompt_tokens,
+        json & native_imports) {
+    json chat = { { "messages", messages } };
+    if (tools != nullptr && !tools->is_null()) {
+        if (!tools->is_array()) {
+            throw std::invalid_argument("neuralese-native-state-text: tools must be an array");
+        }
+        if (!tools->empty()) {
+            chat["tools"] = *tools;
+        }
+    }
+    if (chat_template_kwargs != nullptr && !chat_template_kwargs->is_null()) {
+        if (!chat_template_kwargs->is_object()) {
+            throw std::invalid_argument("neuralese-bad-native-state: chat_template_kwargs must be an object");
+        }
+        chat["chat_template_kwargs"] = *chat_template_kwargs;
+    }
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    const json parsed = oaicompat_chat_params_parse(vocab, chat, meta.chat_params, files, session);
+    if (!files.empty()) {
+        throw std::invalid_argument("neuralese-bad-native-state: native state write context cannot carry media");
+    }
+    const std::string prompt = parsed.at("prompt").get<std::string>();
+    if (prompt.find("<__natlang_native_state:") != std::string::npos) {
+        prompt_tokens = tokenize_native_states(vocab, prompt, /* add_special = */ true, /* parse_special = */ true,
+                                               meta.native_states, &native_imports);
+    } else {
+        prompt_tokens = common_tokenize(vocab, prompt, /* add_special = */ true, /* parse_special = */ true);
+    }
+}
+
+static json build_prefix_capture_segments(
+        const llama_tokens & prefix_tokens,
+        const json & native_imports,
+        const native_state_registry & registry,
+        int32_t n_vocab) {
+    int32_t n_own = 0;
+    json segments = rl_prompt_segments(prefix_tokens, native_imports, registry, n_vocab, 0, 0, n_own);
+    for (auto & seg : segments) {
+        if (seg.is_object() && seg.value("kind", std::string()) == "native_state") {
+            const std::string id = seg.value("id", std::string());
+            const auto stored = registry.store.get(id);
+            if (stored) {
+                seg["token_count"] = stored->block.n_tokens();
+            }
+        }
+    }
+    return segments;
+}
+
+static server_task build_native_capture_task(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const llama_tokens & prompt_tokens,
+        const json & native_imports,
+        const std::unordered_set<size_t> & import_bounds,
+        bool prompt_from_messages,
+        const llama_tokens & reply_tokens,
+        const std::optional<std::string> & text_opt,
+        const std::optional<std::string> & select_opt,
+        const std::optional<std::string> & value_type_opt,
+        server_response_reader & rd) {
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    const llama_token im_end = single_special_token(vocab, "<|im_end|>");
+    const auto is_stop = [&](llama_token tok) {
+        return llama_vocab_is_eog(vocab, tok) || (im_end != LLAMA_TOKEN_NULL && tok == im_end);
+    };
+
+    size_t end = reply_tokens.size();
+    for (size_t i = 0; i < reply_tokens.size(); ++i) {
+        if (is_stop(reply_tokens[i])) {
+            end = i;
+            break;
+        }
+    }
+
+    const llama_token think_open  = single_special_token(vocab, "<think>");
+    const llama_token think_close = single_special_token(vocab, "</think>");
+    const bool prompt_opened = prompt_opened_think(vocab, prompt_tokens, n_vocab, think_open);
+
+    llama_tokens lead;
+    llama_tokens span;
+
+    if (text_opt.has_value()) {
+        if (select_opt.has_value()) {
+            throw std::invalid_argument("neuralese-native-capture: a capture selects reply text or writes text, not both");
+        }
+        lead.assign(reply_tokens.begin(), reply_tokens.begin() + (ptrdiff_t) end);
+        const bool reply_opened = think_open != LLAMA_TOKEN_NULL &&
+            std::find(lead.begin(), lead.end(), think_open) != lead.end();
+        const bool reply_closed = think_close != LLAMA_TOKEN_NULL &&
+            std::find(lead.begin(), lead.end(), think_close) != lead.end();
+        if ((prompt_opened || reply_opened) && !reply_closed && think_close != LLAMA_TOKEN_NULL) {
+            lead.push_back(think_close);
+        }
+        // parse_special=false matches engine.py written_tokens (escaped specials tokenized as plain text)
+        span = common_tokenize(vocab, *text_opt, /* add_special = */ false, /* parse_special = */ false);
+    } else if (select_opt.has_value()) {
+        const char * in_reasoning_env = std::getenv("NATLANG_CAPTURE_SELECT_IN_REASONING");
+        const bool select_in_reasoning = in_reasoning_env != nullptr && std::string(in_reasoning_env) == "1";
+        size_t search_from = 0;
+        if (!select_in_reasoning && think_close != LLAMA_TOKEN_NULL) {
+            for (size_t i = 0; i < end; ++i) {
+                if (reply_tokens[i] == think_close) {
+                    search_from = i + 1;
+                }
+            }
+        }
+        llama_tokens sub(reply_tokens.begin() + (ptrdiff_t) search_from, reply_tokens.begin() + (ptrdiff_t) end);
+        const auto [rel_start, rel_end] = select_span_tokens(vocab, sub, *select_opt);
+        const size_t start = search_from + rel_start;
+        const size_t stop  = search_from + rel_end;
+        lead.assign(reply_tokens.begin(), reply_tokens.begin() + (ptrdiff_t) start);
+        span.assign(reply_tokens.begin() + (ptrdiff_t) start, reply_tokens.begin() + (ptrdiff_t) stop);
+    } else {
+        size_t start = 0;
+        if (think_close != LLAMA_TOKEN_NULL) {
+            for (size_t i = 0; i < end; ++i) {
+                if (reply_tokens[i] == think_close) {
+                    start = i + 1;
+                }
+            }
+        }
+        if (start == 0 && prompt_opened) {
+            throw std::invalid_argument("neuralese-native-capture: the reply ended inside its reasoning: no content to capture");
+        }
+        lead.assign(reply_tokens.begin(), reply_tokens.begin() + (ptrdiff_t) start);
+        span.assign(reply_tokens.begin() + (ptrdiff_t) start, reply_tokens.begin() + (ptrdiff_t) end);
+    }
+
+    if (span.empty() && !text_opt.has_value()) {
+        throw std::invalid_argument("neuralese-native-capture: the reply has no content to capture, or carries role markers");
+    }
+    for (const llama_token tok : span) {
+        if (is_role_marker(meta, tok)) {
+            throw std::invalid_argument("neuralese-native-capture: the reply has no content to capture, or carries role markers");
+        }
+    }
+    if (text_opt.has_value()) {
+        for (const llama_token tok : lead) {
+            if (is_role_marker(meta, tok)) {
+                throw std::invalid_argument("neuralese-native-capture: the reply has no content to capture, or carries role markers");
+            }
+        }
+    }
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        const llama_token tok = prompt_tokens[i];
+        if (tok >= n_vocab) {
+            continue;
+        }
+        if (prompt_from_messages) {
+            if (tok == meta.native_produce_open || tok == meta.native_produce_close) {
+                throw std::invalid_argument("neuralese-native-capture: the reply has no content to capture, or carries role markers");
+            }
+        } else if (is_role_marker(meta, tok) && import_bounds.count(i) == 0) {
+            throw std::invalid_argument("neuralese-native-capture: the reply has no content to capture, or carries role markers");
+        }
+    }
+
+    llama_tokens prefix_tokens = prompt_tokens;
+    prefix_tokens.insert(prefix_tokens.end(), lead.begin(), lead.end());
+    prefix_tokens.push_back(meta.native_produce_open);
+
+    const int32_t total_positions = (int32_t) (prefix_tokens.size() + span.size());
+    if (total_positions + 1 >= meta.slot_n_ctx) {
+        throw std::invalid_argument("context-length: captured reply and its context exceed this model context");
+    }
+
+    json prefix_segments = build_prefix_capture_segments(prefix_tokens, native_imports, meta.native_states, n_vocab);
+
+    llama_tokens all_tokens = prefix_tokens;
+    all_tokens.insert(all_tokens.end(), span.begin(), span.end());
+
+    server_task task(SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE);
+    task.id = rd.get_new_id();
+    task.tokens = server_tokens(std::move(all_tokens), false);
+    task.native_capture_span_start = (int32_t) prefix_tokens.size();
+    task.native_capture_text       = text_opt;
+    task.native_capture_value_type = value_type_opt;
+    task.native_capture_segments   = std::move(prefix_segments);
+    task.params.native_producer_kind = text_opt.has_value() ? "span" : "capture";
+    task.params.cache_prompt         = true;
+    return task;
+}
+
+} // namespace
+
+server_task server_native_write_text_task(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const json & body,
+        server_response_reader & rd) {
+    check_native_write_available(meta);
+    if (!body.is_object()) {
+        throw std::invalid_argument("neuralese-bad-native-state: request body must be a JSON object");
+    }
+    if (!body.contains("text") || !body.at("text").is_string()) {
+        throw std::invalid_argument("neuralese-native-state-text: native text writes require text");
+    }
+    check_optional_adapters(body);
+    const std::string text = body.at("text").get<std::string>();
+    const std::optional<std::string> value_type = parse_optional_value_type(body);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    const auto has_non_null = [&](const char * key) {
+        return body.contains(key) && !body.at(key).is_null();
+    };
+    const bool has_context = has_non_null("messages") || has_non_null("tools") ||
+                             has_non_null("prompt_token_ids") || has_non_null("prompt_segments") ||
+                             has_non_null("reply_token_ids") || has_non_null("chat_template_kwargs");
+
+    auto build_default_frame = [&]() {
+        // exact serve/engine.py text_producer_messages(text): [{"role": "user", "content": text}]
+        const json messages = json::array({ json { { "role", "user" }, { "content", text } } });
+        llama_tokens prompt_tokens;
+        json native_imports = json::array();
+        std::unordered_set<size_t> import_bounds;
+        render_messages_for_write(meta, vocab, messages, nullptr, nullptr, prompt_tokens, native_imports);
+        return build_native_capture_task(meta, vocab, prompt_tokens, native_imports, import_bounds,
+                                         /* prompt_from_messages = */ true, /* reply_tokens = */ {},
+                                         text, /* select_opt = */ std::nullopt, value_type, rd);
+    };
+
+    if (!has_context) {
+        return build_default_frame();
+    }
+
+    try {
+        llama_tokens prompt_tokens;
+        json native_imports = json::array();
+        std::unordered_set<size_t> import_bounds;
+        llama_tokens reply_tokens;
+        bool prompt_from_messages = false;
+
+        if (has_non_null("prompt_token_ids") && has_non_null("prompt_segments")) {
+            throw std::invalid_argument("neuralese-native-capture: give the prompt as token ids or as segments, not both");
+        }
+        if (has_non_null("reply_token_ids")) {
+            reply_tokens = parse_token_id_array(body.at("reply_token_ids"), n_vocab,
+                                                "neuralese-native-capture: capture needs the prompt and reply token ids");
+        }
+        if (has_non_null("prompt_segments")) {
+            parse_prompt_segments(meta, n_vocab, body.at("prompt_segments"), prompt_tokens, native_imports, import_bounds);
+        } else if (has_non_null("prompt_token_ids")) {
+            prompt_tokens = parse_token_id_array(body.at("prompt_token_ids"), n_vocab,
+                                                 "neuralese-native-capture: capture needs the prompt and reply token ids");
+        } else {
+            prompt_from_messages = true;
+            json messages;
+            if (has_non_null("messages")) {
+                messages = body.at("messages");
+                if (!messages.is_array() || messages.empty()) {
+                    throw std::invalid_argument("neuralese-native-state-text: a text write's context messages are a nonempty list");
+                }
+            } else {
+                messages = json::array({ json { { "role", "user" }, { "content", text } } });
+                reply_tokens.clear();
+            }
+            const json * tools  = body.contains("tools") ? &body.at("tools") : nullptr;
+            const json * kwargs = body.contains("chat_template_kwargs") ? &body.at("chat_template_kwargs") : nullptr;
+            render_messages_for_write(meta, vocab, messages, tools, kwargs, prompt_tokens, native_imports);
+        }
+
+        return build_native_capture_task(meta, vocab, prompt_tokens, native_imports, import_bounds,
+                                         prompt_from_messages, reply_tokens, text, /* select_opt = */ std::nullopt,
+                                         value_type, rd);
+    } catch (const std::invalid_argument & e) {
+        // engine.py write_in_context: if the producing call's context overflows this model's context,
+        // fall back to writing the text in text_producer_messages(text)'s call
+        const std::string what = e.what();
+        if (what.rfind("context-length:", 0) == 0) {
+            return build_default_frame();
+        }
+        throw;
+    }
+}
+
+server_task server_native_capture_task(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const json & body,
+        server_response_reader & rd) {
+    check_native_write_available(meta);
+    if (!body.is_object()) {
+        throw std::invalid_argument("neuralese-bad-native-state: request body must be a JSON object");
+    }
+    check_optional_adapters(body);
+    const std::optional<std::string> value_type = parse_optional_value_type(body);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::optional<std::string> select_opt;
+    if (body.contains("select") && !body.at("select").is_null()) {
+        if (!body.at("select").is_string() || body.at("select").get<std::string>().empty()) {
+            throw std::invalid_argument("neuralese-native-capture: capture select must be nonempty text");
+        }
+        select_opt = body.at("select").get<std::string>();
+    }
+
+    const bool has_ids      = body.contains("prompt_token_ids") && !body.at("prompt_token_ids").is_null();
+    const bool has_segments = body.contains("prompt_segments")  && !body.at("prompt_segments").is_null();
+    if (has_ids && has_segments) {
+        throw std::invalid_argument("neuralese-native-capture: give the prompt as token ids or as segments, not both");
+    }
+    if (!has_ids && !has_segments) {
+        throw std::invalid_argument("neuralese-native-capture: capture needs the prompt and reply token ids");
+    }
+    if (!body.contains("reply_token_ids") || body.at("reply_token_ids").is_null()) {
+        throw std::invalid_argument("neuralese-native-capture: capture needs the prompt and reply token ids");
+    }
+
+    llama_tokens prompt_tokens;
+    json native_imports = json::array();
+    std::unordered_set<size_t> import_bounds;
+    if (has_segments) {
+        parse_prompt_segments(meta, n_vocab, body.at("prompt_segments"), prompt_tokens, native_imports, import_bounds);
+    } else {
+        prompt_tokens = parse_token_id_array(body.at("prompt_token_ids"), n_vocab,
+                                             "neuralese-native-capture: capture needs the prompt and reply token ids");
+    }
+    const llama_tokens reply_tokens = parse_token_id_array(
+        body.at("reply_token_ids"), n_vocab, "neuralese-native-capture: capture needs the prompt and reply token ids");
+
+    return build_native_capture_task(meta, vocab, prompt_tokens, native_imports, import_bounds,
+                                     /* prompt_from_messages = */ false, reply_tokens,
+                                     /* text_opt = */ std::nullopt, select_opt, value_type, rd);
 }

@@ -37,6 +37,9 @@ struct server_context_meta {
 
     // natlang native states (--native-state files and stored artifacts)
     const native_state_registry & native_states;
+    bool        native_produces      = false;
+    llama_token native_produce_open  = LLAMA_TOKEN_NULL;
+    llama_token native_produce_close = LLAMA_TOKEN_NULL;
 
     // tokens
     std::string bos_token_str;
@@ -97,6 +100,9 @@ struct server_context {
     // unknown; thread-safe. Embedders (wllama) read produced states with it, as GET /v1/neuralese/native-states/:id
     // does; they put states with SERVER_TASK_TYPE_NATIVE_STATE_REGISTER carrying the bytes.
     std::shared_ptr<const native_state_store::entry> get_native_state(const std::string & id) const;
+
+    // GET /v1/neuralese/info JSON payload; include_rl_binding=false omits process/GGUF file hashing (e.g. wllama)
+    json get_neuralese_info(bool include_rl_binding = true) const;
 };
 
 
@@ -132,6 +138,21 @@ std::vector<server_task> server_score_tasks(
         server_score_batch & out);
 
 json server_score_response(const server_score_batch & batch);
+
+// natlang native state write-text & capture (POST /v1/neuralese/native-states/{write-text,capture} and wllama):
+// builds a SERVER_TASK_TYPE_NATIVE_STATE_CAPTURE task from the request JSON; throws std::invalid_argument on invalid
+// input or when native state production is unavailable.
+server_task server_native_write_text_task(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const json & body,
+        server_response_reader & rd);
+
+server_task server_native_capture_task(
+        const server_context_meta & meta,
+        const llama_vocab * vocab,
+        const json & body,
+        server_response_reader & rd);
 
 // forward declarations
 struct server_res_generator;
@@ -180,6 +201,8 @@ struct server_routes {
     server_http_context::handler_t get_neuralese_info;
     server_http_context::handler_t get_native_state;
     server_http_context::handler_t put_native_state;
+    server_http_context::handler_t post_native_state_write_text;
+    server_http_context::handler_t post_native_state_capture;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
 

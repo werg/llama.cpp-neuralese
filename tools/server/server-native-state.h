@@ -139,3 +139,6 @@ public:
 
 // the bytes of a local native-state file (a store file); throws std::invalid_argument when it cannot be read
 std::string native_state_read_file(const std::string & path);
+
+// lowercase hex SHA-256 of arbitrary bytes (e.g. source_text_sha256 in write-text / capture responses)
+std::string native_state_sha256_hex(const std::string & data);
