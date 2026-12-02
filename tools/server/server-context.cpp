@@ -9702,39 +9702,99 @@ server_task server_native_capture_task(
     const std::optional<std::string> value_type = parse_optional_value_type(body);
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 
+    const auto has_non_null = [&](const char * key) {
+        return body.contains(key) && !body.at(key).is_null();
+    };
+
     std::optional<std::string> select_opt;
-    if (body.contains("select") && !body.at("select").is_null()) {
+    if (has_non_null("select")) {
         if (!body.at("select").is_string() || body.at("select").get<std::string>().empty()) {
             throw std::invalid_argument("neuralese-native-capture: capture select must be nonempty text");
         }
         select_opt = body.at("select").get<std::string>();
     }
 
-    const bool has_ids      = body.contains("prompt_token_ids") && !body.at("prompt_token_ids").is_null();
-    const bool has_segments = body.contains("prompt_segments")  && !body.at("prompt_segments").is_null();
+    const bool has_ids       = has_non_null("prompt_token_ids");
+    const bool has_segments  = has_non_null("prompt_segments");
+    const bool has_messages  = has_non_null("messages");
+    const bool has_reply_ids = has_non_null("reply_token_ids");
+    const bool has_text      = has_non_null("text");
+    const bool has_reasoning = has_non_null("reasoning");
+
     if (has_ids && has_segments) {
         throw std::invalid_argument("neuralese-native-capture: give the prompt as token ids or as segments, not both");
     }
-    if (!has_ids && !has_segments) {
+    if (!has_ids && !has_segments && !has_messages) {
         throw std::invalid_argument("neuralese-native-capture: capture needs the prompt and reply token ids");
     }
-    if (!body.contains("reply_token_ids") || body.at("reply_token_ids").is_null()) {
+    if (!has_reply_ids && !has_text && !has_reasoning) {
         throw std::invalid_argument("neuralese-native-capture: capture needs the prompt and reply token ids");
+    }
+
+    bool enable_thinking_false = false;
+    if (has_non_null("chat_template_kwargs")) {
+        const json & kwargs = body.at("chat_template_kwargs");
+        if (!kwargs.is_object()) {
+            throw std::invalid_argument("neuralese-bad-native-state: chat_template_kwargs must be an object");
+        }
+        if (kwargs.contains("enable_thinking") && kwargs.at("enable_thinking").is_boolean() &&
+            !kwargs.at("enable_thinking").get<bool>()) {
+            enable_thinking_false = true;
+        }
     }
 
     llama_tokens prompt_tokens;
     json native_imports = json::array();
     std::unordered_set<size_t> import_bounds;
+    bool prompt_from_messages = false;
     if (has_segments) {
         parse_prompt_segments(meta, n_vocab, body.at("prompt_segments"), prompt_tokens, native_imports, import_bounds);
-    } else {
+    } else if (has_ids) {
         prompt_tokens = parse_token_id_array(body.at("prompt_token_ids"), n_vocab,
                                              "neuralese-native-capture: capture needs the prompt and reply token ids");
+    } else {
+        prompt_from_messages = true;
+        const json & messages = body.at("messages");
+        if (!messages.is_array() || messages.empty()) {
+            throw std::invalid_argument("neuralese-native-capture: capture context messages must be a nonempty list");
+        }
+        const json * tools  = body.contains("tools") ? &body.at("tools") : nullptr;
+        const json * kwargs = body.contains("chat_template_kwargs") ? &body.at("chat_template_kwargs") : nullptr;
+        render_messages_for_write(meta, vocab, messages, tools, kwargs, prompt_tokens, native_imports);
     }
-    const llama_tokens reply_tokens = parse_token_id_array(
-        body.at("reply_token_ids"), n_vocab, "neuralese-native-capture: capture needs the prompt and reply token ids");
+
+    llama_tokens reply_tokens;
+    if (has_reply_ids) {
+        reply_tokens = parse_token_id_array(
+            body.at("reply_token_ids"), n_vocab, "neuralese-native-capture: capture needs the prompt and reply token ids");
+    } else {
+        if (has_text && !body.at("text").is_string()) {
+            throw std::invalid_argument("neuralese-native-capture: capture text must be a string");
+        }
+        if (has_reasoning && !body.at("reasoning").is_string()) {
+            throw std::invalid_argument("neuralese-native-capture: capture reasoning must be a string");
+        }
+        const std::string reply_text      = has_text ? body.at("text").get<std::string>() : std::string();
+        const std::string reply_reasoning = has_reasoning ? body.at("reasoning").get<std::string>() : std::string();
+        const llama_token think_open  = single_special_token(vocab, "<think>");
+        const llama_token think_close = single_special_token(vocab, "</think>");
+        const bool prompt_opened = prompt_opened_think(vocab, prompt_tokens, n_vocab, think_open);
+
+        if (enable_thinking_false || (reply_reasoning.empty() && !prompt_opened)) {
+            reply_tokens = common_tokenize(vocab, reply_text, /* add_special = */ false, /* parse_special = */ false);
+        } else {
+            if (!reply_reasoning.empty()) {
+                reply_tokens = common_tokenize(vocab, reply_reasoning, /* add_special = */ false, /* parse_special = */ false);
+            }
+            if (think_close != LLAMA_TOKEN_NULL) {
+                reply_tokens.push_back(think_close);
+            }
+            const llama_tokens text_tokens = common_tokenize(vocab, reply_text, /* add_special = */ false, /* parse_special = */ false);
+            reply_tokens.insert(reply_tokens.end(), text_tokens.begin(), text_tokens.end());
+        }
+    }
 
     return build_native_capture_task(meta, vocab, prompt_tokens, native_imports, import_bounds,
-                                     /* prompt_from_messages = */ false, reply_tokens,
+                                     prompt_from_messages, reply_tokens,
                                      /* text_opt = */ std::nullopt, select_opt, value_type, rd);
 }

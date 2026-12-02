@@ -402,3 +402,79 @@ def test_capture_reply_select_and_prompt_segments():
     res_bad_adapters = server.make_request("POST", "/v1/neuralese/native-states/write-text", data={
         "text": "hi", "adapters": ["nnt1_abc"]})
     assert res_bad_adapters.status_code == 400, res_bad_adapters.body
+
+
+def test_capture_from_messages_text_reasoning_without_token_ids():
+    server.start()
+    info = server.make_request("GET", "/v1/neuralese/info")
+    assert info.status_code == 200, info.body
+    markers = info.body["native_state"]["role_marker_ids"]
+    think_close = tokenize("</think>", special=True)[0]
+
+    messages = [{"role": "user", "content": "Summarize ticket 4411."}]
+    reasoning = "Draft: order 4411 needs refund."
+    text = '{"note":"order 4411 needs refund"}'
+
+    # 1) Full content capture from messages + reasoning + text (no token IDs)
+    res_full = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "messages": messages,
+        "reasoning": reasoning,
+        "text": text,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "type": "Neuralese<Summary>",
+    })
+    assert res_full.status_code == 201, res_full.body
+    validate_source_capture(res_full.body, text, markers)
+    assert res_full.body["native_state"]["producer_kind"] == "capture"
+    assert res_full.body["native_state"]["type"] == "Neuralese<Summary>"
+    prefix_tokens = res_full.body["source_capture"]["segments"][0]["token_ids"]
+    assert prefix_tokens[res_full.body["source_capture"]["payload_start"] - 2] == think_close
+
+    # 2) Selected span from messages + reasoning + text + select (ignores duplicate in reasoning)
+    res_sel = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "messages": messages,
+        "reasoning": reasoning,
+        "text": text,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "select": "order 4411 needs refund",
+    })
+    assert res_sel.status_code == 201, res_sel.body
+    assert "order 4411 needs refund" in res_sel.body["source_text"]
+    assert res_sel.body["native_state"]["producer_kind"] == "capture"
+    validate_source_capture(res_sel.body, res_sel.body["source_text"], markers)
+
+    # 3) enable_thinking: False -> tokenizes text alone without inserting a second </think>
+    nothink_prompt = tokenize(apply_template(messages, chat_template_kwargs={"enable_thinking": False}), special=True)
+    res_nothink = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "messages": messages,
+        "text": "Order 4411 summary",
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+    assert res_nothink.status_code == 201, res_nothink.body
+    validate_source_capture(res_nothink.body, "Order 4411 summary", markers)
+    assert res_nothink.body["native_state"]["producer_kind"] == "capture"
+    nothink_tokens = res_nothink.body["source_capture"]["segments"][0]["token_ids"]
+    assert nothink_tokens.count(think_close) == nothink_prompt.count(think_close)
+    assert nothink_tokens[-3:-1] != [think_close, think_close]
+
+    # 4) messages + text without reasoning on a thinking prompt -> closes </think> automatically
+    res_no_reason = server.make_request("POST", "/v1/neuralese/native-states/capture", data={
+        "messages": messages,
+        "text": "Order 4411 concise summary",
+        "chat_template_kwargs": {"enable_thinking": True},
+    })
+    assert res_no_reason.status_code == 201, res_no_reason.body
+    validate_source_capture(res_no_reason.body, "Order 4411 concise summary", markers)
+    assert res_no_reason.body["native_state"]["producer_kind"] == "capture"
+
+    # 5) Fail fast with 400 when neither token IDs nor messages+text are provided
+    for bad_body in [
+        {},
+        {"messages": messages},
+        {"text": "only text"},
+        {"messages": [], "text": "empty messages"},
+    ]:
+        res_bad = server.make_request("POST", "/v1/neuralese/native-states/capture", data=bad_body)
+        assert res_bad.status_code == 400, (bad_body, res_bad.body)
+        assert "neuralese-native-capture" in res_bad.body["error"]["message"]
+
