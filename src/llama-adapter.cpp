@@ -4,10 +4,14 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
-#include <map>
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cctype>
+#include <cmath>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -148,6 +152,15 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
+const llama_adapter_lora_weight * llama_adapter_lora::get_weight(const std::string & name) const {
+    const auto pos = ab_map.find(name);
+    if (pos != ab_map.end()) {
+        return &pos->second;
+    }
+
+    return nullptr;
+}
+
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
@@ -214,9 +227,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
 
         auto adapter_type = get_kv_str(llm_kv(LLM_KV_ADAPTER_TYPE));
-        if (adapter_type != "lora") {
-            throw std::runtime_error("expect adapter.type to be 'lora', but got: " + adapter_type);
+        if (adapter_type != "lora" && adapter_type != "shared_basis") {
+            throw std::runtime_error("expect adapter.type to be 'lora' or 'shared_basis', but got: " + adapter_type);
         }
+        adapter.is_shared_basis = (adapter_type == "shared_basis");
 
         adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
 
@@ -286,6 +300,14 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
                 ab_map[name] = llama_adapter_lora_weight(nullptr, cur);
             } else {
                 ab_map[name].b = cur;
+            }
+        } else if (str_endswith(name, ".lora_c")) {
+            replace_all(name, ".lora_c", "");
+            adapter.is_shared_basis = true;
+            if (ab_map.find(name) == ab_map.end()) {
+                ab_map[name] = llama_adapter_lora_weight(nullptr, nullptr, cur);
+            } else {
+                ab_map[name].c = cur;
             }
         } else if (str_endswith(name, "_norm.weight")) {
             // TODO: add support for norm vector
@@ -370,17 +392,24 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             if (model_tensor->ne[0] != w.a->ne[0] || model_tensor->ne[1] != w.b->ne[1]) {
                 throw std::runtime_error("tensor '" + name + "' has incorrect shape (hint: maybe wrong base model?)");
             }
-            if (w.a->ne[1] != w.b->ne[0]) {
+            if (!adapter.is_shared_basis && w.a->ne[1] != w.b->ne[0]) {
                 throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
+            }
+            if (w.c != nullptr && (w.c->ne[0] != w.a->ne[1] || w.c->ne[1] != w.b->ne[0])) {
+                throw std::runtime_error("lora_c tensor for '" + name + "' has incompatible core shape");
             }
         }
 
         // save tensor to adapter
         ggml_tensor * tensor_a = ggml_dup_tensor(dev_ctx, w.a);
         ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);
+        ggml_tensor * tensor_c = w.c ? ggml_dup_tensor(dev_ctx, w.c) : nullptr;
         ggml_set_name(tensor_a, w.a->name);
         ggml_set_name(tensor_b, w.b->name);
-        adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        if (tensor_c) {
+            ggml_set_name(tensor_c, w.c->name);
+        }
+        adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b, tensor_c);
     }
 
     // allocate tensors / buffers and zero
@@ -415,9 +444,22 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         };
         for (auto & it : adapter.ab_map) {
             auto orig = ab_map[it.first];
-            auto dev  = it.second;
+            auto & dev = it.second;
             set_tensor(orig.a, dev.a);
             set_tensor(orig.b, dev.b);
+            if (orig.c && dev.c) {
+                set_tensor(orig.c, dev.c);
+                const int64_t nelem = ggml_nelements(orig.c);
+                dev.c_host.resize((size_t) nelem);
+                if (orig.c->type == GGML_TYPE_F32) {
+                    std::memcpy(dev.c_host.data(), read_buf.data(), (size_t) nelem * sizeof(float));
+                } else {
+                    const auto * traits = ggml_get_type_traits(orig.c->type);
+                    if (traits && traits->to_float) {
+                        traits->to_float(read_buf.data(), dev.c_host.data(), nelem);
+                    }
+                }
+            }
         }
     }
 
@@ -524,4 +566,520 @@ uint64_t llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_
 const llama_token * llama_adapter_get_alora_invocation_tokens(const llama_adapter_lora * adapter) {
     GGML_ASSERT(adapter);
     return adapter->alora_invocation_tokens.data();
+}
+
+//
+// Shared-Basis LoRA core loader (GGUF & safetensors)
+//
+
+bool llama_adapter_lora_is_shared_basis(const struct llama_adapter_lora * adapter) {
+    return adapter != nullptr && adapter->is_shared_basis;
+}
+
+namespace {
+
+struct st_tensor_entry {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t off_begin = 0;
+    uint64_t off_end   = 0;
+};
+
+struct mini_json_reader {
+    const char * s;
+    size_t n;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+            ++pos;
+        }
+    }
+
+    char peek() {
+        skip_ws();
+        return pos < n ? s[pos] : '\0';
+    }
+
+    void expect(char c) {
+        skip_ws();
+        if (pos >= n || s[pos] != c) {
+            throw std::runtime_error(std::string("safetensors header: expected '") + c + "'");
+        }
+        ++pos;
+    }
+
+    std::string parse_string() {
+        expect('"');
+        std::string out;
+        while (pos < n && s[pos] != '"') {
+            if (s[pos] == '\\') {
+                ++pos;
+                if (pos >= n) throw std::runtime_error("safetensors header: unterminated escape");
+                switch (s[pos]) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u':
+                        if (pos + 4 >= n) throw std::runtime_error("safetensors header: bad \\u escape");
+                        pos += 4;
+                        out.push_back('?');
+                        break;
+                    default: out.push_back(s[pos]); break;
+                }
+                ++pos;
+            } else {
+                out.push_back(s[pos++]);
+            }
+        }
+        expect('"');
+        return out;
+    }
+
+    uint64_t parse_u64() {
+        skip_ws();
+        if (pos >= n || !std::isdigit((unsigned char) s[pos])) {
+            throw std::runtime_error("safetensors header: expected integer");
+        }
+        uint64_t v = 0;
+        while (pos < n && std::isdigit((unsigned char) s[pos])) {
+            v = v * 10 + (uint64_t) (s[pos++] - '0');
+        }
+        return v;
+    }
+
+    void skip_value() {
+        char c = peek();
+        if (c == '"') {
+            parse_string();
+        } else if (c == '{') {
+            expect('{');
+            if (peek() != '}') {
+                for (;;) {
+                    parse_string();
+                    expect(':');
+                    skip_value();
+                    if (peek() == ',') { expect(','); continue; }
+                    break;
+                }
+            }
+            expect('}');
+        } else if (c == '[') {
+            expect('[');
+            if (peek() != ']') {
+                for (;;) {
+                    skip_value();
+                    if (peek() == ',') { expect(','); continue; }
+                    break;
+                }
+            }
+            expect(']');
+        } else {
+            while (pos < n && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && !std::isspace((unsigned char) s[pos])) {
+                ++pos;
+            }
+        }
+    }
+
+    std::unordered_map<std::string, st_tensor_entry> parse_header() {
+        std::unordered_map<std::string, st_tensor_entry> out;
+        expect('{');
+        if (peek() == '}') {
+            expect('}');
+            return out;
+        }
+        for (;;) {
+            std::string key = parse_string();
+            expect(':');
+            if (key == "__metadata__") {
+                skip_value();
+            } else {
+                st_tensor_entry entry;
+                expect('{');
+                if (peek() != '}') {
+                    for (;;) {
+                        std::string f = parse_string();
+                        expect(':');
+                        if (f == "dtype") {
+                            entry.dtype = parse_string();
+                        } else if (f == "shape") {
+                            expect('[');
+                            if (peek() != ']') {
+                                for (;;) {
+                                    entry.shape.push_back((int64_t) parse_u64());
+                                    if (peek() == ',') { expect(','); continue; }
+                                    break;
+                                }
+                            }
+                            expect(']');
+                        } else if (f == "data_offsets") {
+                            expect('[');
+                            entry.off_begin = parse_u64();
+                            expect(',');
+                            entry.off_end = parse_u64();
+                            expect(']');
+                        } else {
+                            skip_value();
+                        }
+                        if (peek() == ',') { expect(','); continue; }
+                        break;
+                    }
+                }
+                expect('}');
+                out.emplace(std::move(key), std::move(entry));
+            }
+            if (peek() == ',') { expect(','); continue; }
+            break;
+        }
+        expect('}');
+        return out;
+    }
+};
+
+static std::vector<float> decode_st_floats(const uint8_t * ptr, size_t nbytes, const std::string & dtype) {
+    if (dtype == "F32") {
+        if (nbytes % 4 != 0) throw std::runtime_error("safetensors F32 misaligned");
+        std::vector<float> out(nbytes / 4);
+        std::memcpy(out.data(), ptr, nbytes);
+        return out;
+    }
+    if (dtype == "F16") {
+        if (nbytes % 2 != 0) throw std::runtime_error("safetensors F16 misaligned");
+        const size_t n = nbytes / 2;
+        std::vector<float> out(n);
+        const auto * src = reinterpret_cast<const ggml_fp16_t *>(ptr);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = ggml_fp16_to_fp32(src[i]);
+        }
+        return out;
+    }
+    if (dtype == "BF16") {
+        if (nbytes % 2 != 0) throw std::runtime_error("safetensors BF16 misaligned");
+        const size_t n = nbytes / 2;
+        std::vector<float> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t b16 = 0;
+            std::memcpy(&b16, ptr + 2 * i, 2);
+            uint32_t u32 = ((uint32_t) b16) << 16;
+            std::memcpy(&out[i], &u32, 4);
+        }
+        return out;
+    }
+    throw std::runtime_error("shared-basis core: unsupported safetensors dtype '" + dtype + "'");
+}
+
+static bool str_ends_with(const std::string & s, const std::string & suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+static std::string strip_core_suffix(std::string name) {
+    if (str_ends_with(name, ".lora_c")) {
+        name.resize(name.size() - 7);
+    } else if (str_ends_with(name, ".C")) {
+        name.resize(name.size() - 2);
+    }
+    return name;
+}
+
+static std::string map_hf_to_gguf_target(const std::string & raw) {
+    std::string s = raw;
+    if (s.rfind("port.hf.", 0) == 0) s = s.substr(8);
+    if (s.rfind("model.",   0) == 0) s = s.substr(6);
+    if (str_ends_with(s, ".weight")) s.resize(s.size() - 7);
+    if (s.rfind("layers.", 0) != 0) {
+        return raw;
+    }
+    const size_t dot1 = s.find('.', 7);
+    if (dot1 == std::string::npos) return raw;
+    const std::string layer = s.substr(7, dot1 - 7);
+    const std::string sub   = s.substr(dot1 + 1);
+
+    std::string gguf_sub;
+    if      (sub == "self_attn.q_proj")                                 gguf_sub = "attn_q";
+    else if (sub == "self_attn.k_proj")                                 gguf_sub = "attn_k";
+    else if (sub == "self_attn.v_proj")                                 gguf_sub = "attn_v";
+    else if (sub == "self_attn.out_proj" || sub == "self_attn.o_proj")  gguf_sub = "attn_output";
+    else if (sub == "self_attn.gate" || sub == "self_attn.gate_proj")   gguf_sub = "attn_gate";
+    else if (sub == "conv.in_proj" || sub == "shortconv.in_proj")       gguf_sub = "shortconv.in_proj";
+    else if (sub == "conv.out_proj" || sub == "shortconv.out_proj")     gguf_sub = "shortconv.out_proj";
+    else if (sub == "feed_forward.w1" || sub == "mlp.gate_proj")        gguf_sub = "ffn_gate";
+    else if (sub == "feed_forward.w3" || sub == "mlp.up_proj")          gguf_sub = "ffn_up";
+    else if (sub == "feed_forward.w2" || sub == "mlp.down_proj")        gguf_sub = "ffn_down";
+    else return raw;
+
+    return "blk." + layer + "." + gguf_sub + ".weight";
+}
+
+static bool insert_core_matrix(
+        const llama_adapter_lora * basis,
+        const std::string & target_name,
+        const float * data,
+        int64_t rows,
+        int64_t cols,
+        llama_adapter_shared_basis_core & out) {
+    const llama_adapter_lora_weight * lw = basis->get_weight(target_name);
+    if (!lw) {
+        return false;
+    }
+    const int64_t r_l = lw->r_l();
+    const int64_t r_r = lw->r_r();
+    if (rows <= 0 || cols <= 0 || rows > r_l || cols > r_r) {
+        throw std::runtime_error(format(
+                "shared-basis core '%s' shape [%lld, %lld] exceeds basis rank [%lld, %lld]",
+                target_name.c_str(), (long long) rows, (long long) cols, (long long) r_l, (long long) r_r));
+    }
+    std::vector<float> buf((size_t) (r_l * r_r), 0.0f);
+    for (int64_t i = 0; i < rows; ++i) {
+        std::memcpy(buf.data() + (size_t) i * (size_t) r_r,
+                    data       + (size_t) i * (size_t) cols,
+                    (size_t) cols * sizeof(float));
+    }
+    out.cores[target_name]  = std::move(buf);
+    out.shapes[target_name] = { r_l, r_r };
+    return true;
+}
+
+static bool try_unpack_fused_core(
+        const llama_adapter_lora * basis,
+        const std::string & raw_base,
+        const float * data,
+        int64_t rows,
+        int64_t cols,
+        llama_adapter_shared_basis_core & out) {
+    std::string s = raw_base;
+    if (s.rfind("port.hf.", 0) == 0) s = s.substr(8);
+    if (s.rfind("model.",   0) == 0) s = s.substr(6);
+    if (s.rfind("layers.",  0) != 0) return false;
+    const size_t dot1 = s.find('.', 7);
+    if (dot1 == std::string::npos) return false;
+    const std::string layer = s.substr(7, dot1 - 7);
+    const std::string sub   = s.substr(dot1 + 1);
+
+    std::vector<std::string> parts;
+    if (sub == "self_attn.qkv_proj") {
+        parts = { "blk." + layer + ".attn_q.weight",
+                  "blk." + layer + ".attn_k.weight",
+                  "blk." + layer + ".attn_v.weight" };
+    } else if (sub == "feed_forward.gate_up_proj" || sub == "mlp.gate_up_proj") {
+        parts = { "blk." + layer + ".ffn_gate.weight",
+                  "blk." + layer + ".ffn_up.weight" };
+    } else {
+        return false;
+    }
+
+    int64_t row_off = 0, col_off = 0;
+    bool matched_any = false;
+    for (const auto & p : parts) {
+        const auto * lw = basis->get_weight(p);
+        if (!lw) continue;
+        const int64_t rl = lw->r_l();
+        const int64_t rr = lw->r_r();
+        if (row_off + rl > rows || col_off + rr > cols) {
+            throw std::runtime_error("fused shared-basis core '" + raw_base + "' is smaller than basis part ranks");
+        }
+        std::vector<float> sub_buf((size_t) (rl * rr));
+        for (int64_t i = 0; i < rl; ++i) {
+            std::memcpy(sub_buf.data() + (size_t) i * (size_t) rr,
+                        data + (size_t) (row_off + i) * (size_t) cols + (size_t) col_off,
+                        (size_t) rr * sizeof(float));
+        }
+        out.cores[p]  = std::move(sub_buf);
+        out.shapes[p] = { rl, rr };
+        row_off += rl;
+        col_off += rr;
+        matched_any = true;
+    }
+    return matched_any;
+}
+
+static void load_shared_basis_core_safetensors(
+        const llama_adapter_lora * basis,
+        const uint8_t * bytes,
+        size_t nbytes,
+        llama_adapter_shared_basis_core & out) {
+    if (nbytes < 8) {
+        throw std::runtime_error("shared-basis core safetensors buffer too small");
+    }
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, bytes, 8);
+    if (hlen == 0 || 8 + hlen > nbytes) {
+        throw std::runtime_error("shared-basis core safetensors invalid header length");
+    }
+    mini_json_reader jr { reinterpret_cast<const char *>(bytes + 8), (size_t) hlen, 0 };
+    auto entries = jr.parse_header();
+    const uint8_t * data_base = bytes + 8 + hlen;
+    const size_t    data_len  = nbytes - 8 - (size_t) hlen;
+
+    for (const auto & [name, e] : entries) {
+        if (e.off_end < e.off_begin || e.off_end > data_len) {
+            throw std::runtime_error("shared-basis core tensor '" + name + "' data_offsets out of bounds");
+        }
+        auto vals = decode_st_floats(data_base + e.off_begin, (size_t) (e.off_end - e.off_begin), e.dtype);
+        int64_t rows = 0, cols = 0;
+        if (e.shape.size() == 2) {
+            rows = e.shape[0];
+            cols = e.shape[1];
+        } else if (e.shape.size() == 1) {
+            int64_t side = (int64_t) std::llround(std::sqrt((double) e.shape[0]));
+            if (side * side != e.shape[0]) {
+                throw std::runtime_error("shared-basis core 1D tensor '" + name + "' is not square");
+            }
+            rows = cols = side;
+        } else {
+            continue;
+        }
+        if ((int64_t) vals.size() != rows * cols) {
+            throw std::runtime_error("shared-basis core tensor '" + name + "' byte count mismatch");
+        }
+
+        const std::string base = strip_core_suffix(name);
+        if (basis->get_weight(base) != nullptr) {
+            insert_core_matrix(basis, base, vals.data(), rows, cols, out);
+            continue;
+        }
+        const std::string mapped = map_hf_to_gguf_target(base);
+        if (basis->get_weight(mapped) != nullptr) {
+            insert_core_matrix(basis, mapped, vals.data(), rows, cols, out);
+            continue;
+        }
+        try_unpack_fused_core(basis, base, vals.data(), rows, cols, out);
+    }
+}
+
+static void load_shared_basis_core_gguf(
+        const llama_adapter_lora * basis,
+        FILE * file,
+        llama_adapter_shared_basis_core & out) {
+    ggml_context * ctx_init = nullptr;
+    gguf_init_params gparams = { /* .no_alloc = */ true, /* .ctx = */ &ctx_init };
+    gguf_context_ptr ctx_gguf { gguf_init_from_file_ptr(file, gparams) };
+    if (!ctx_gguf) {
+        throw std::runtime_error("failed to parse shared-basis core GGUF");
+    }
+    ggml_context_ptr ctx { ctx_init };
+    llama_file gfile(file);
+
+    std::vector<uint8_t> raw;
+    for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
+        const std::string tname(cur->name);
+        const int tid = gguf_find_tensor(ctx_gguf.get(), cur->name);
+        if (tid < 0) continue;
+        const size_t offs = gguf_get_data_offset(ctx_gguf.get()) + gguf_get_tensor_offset(ctx_gguf.get(), tid);
+        const size_t nb   = ggml_nbytes(cur);
+        if (offs + nb > gfile.size()) {
+            throw std::runtime_error("shared-basis core GGUF tensor '" + tname + "' out of bounds");
+        }
+        raw.resize(nb);
+        gfile.seek(offs, SEEK_SET);
+        gfile.read_raw(raw.data(), nb);
+
+        const int64_t nelem = ggml_nelements(cur);
+        std::vector<float> vals((size_t) nelem);
+        if (cur->type == GGML_TYPE_F32) {
+            std::memcpy(vals.data(), raw.data(), nb);
+        } else {
+            const auto * traits = ggml_get_type_traits(cur->type);
+            if (!traits || !traits->to_float) {
+                throw std::runtime_error("shared-basis core GGUF tensor '" + tname + "' unsupported dtype");
+            }
+            traits->to_float(raw.data(), vals.data(), nelem);
+        }
+        const int64_t cols = cur->ne[0];
+        const int64_t rows = cur->ne[1];
+        const std::string base = strip_core_suffix(tname);
+        if (basis->get_weight(base) != nullptr) {
+            insert_core_matrix(basis, base, vals.data(), rows, cols, out);
+        } else {
+            const std::string mapped = map_hf_to_gguf_target(base);
+            if (basis->get_weight(mapped) != nullptr) {
+                insert_core_matrix(basis, mapped, vals.data(), rows, cols, out);
+            } else {
+                try_unpack_fused_core(basis, base, vals.data(), rows, cols, out);
+            }
+        }
+    }
+}
+
+} // namespace
+
+llama_adapter_shared_basis_core * llama_adapter_shared_basis_core_init(
+        const llama_adapter_lora * basis,
+        const char * path_cores) {
+    if (!basis || !path_cores || !path_cores[0]) {
+        return nullptr;
+    }
+    try {
+        FILE * fp = ggml_fopen(path_cores, "rb");
+        if (!fp) {
+            LLAMA_LOG_ERROR("%s: failed to open '%s': %s\n", __func__, path_cores, strerror(errno));
+            return nullptr;
+        }
+        char magic[4] = {};
+        const size_t nread = fread(magic, 1, 4, fp);
+        fseek(fp, 0, SEEK_SET);
+
+        auto * core = new llama_adapter_shared_basis_core();
+        if (nread == 4 && std::memcmp(magic, "GGUF", 4) == 0) {
+            load_shared_basis_core_gguf(basis, fp, *core);
+            fclose(fp);
+        } else {
+            fclose(fp);
+            std::ifstream in(path_cores, std::ios::binary | std::ios::ate);
+            if (!in) {
+                delete core;
+                return nullptr;
+            }
+            const auto sz = (size_t) in.tellg();
+            in.seekg(0, std::ios::beg);
+            std::vector<uint8_t> bytes(sz);
+            if (sz > 0) {
+                in.read(reinterpret_cast<char *>(bytes.data()), (std::streamsize) sz);
+            }
+            load_shared_basis_core_safetensors(basis, bytes.data(), bytes.size(), *core);
+        }
+        if (core->cores.empty()) {
+            LLAMA_LOG_WARN("%s: shared-basis core '%s' matched zero basis targets\n", __func__, path_cores);
+        }
+        return core;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to load shared-basis core '%s': %s\n", __func__, path_cores, err.what());
+        return nullptr;
+    }
+}
+
+llama_adapter_shared_basis_core * llama_adapter_shared_basis_core_init_from_memory(
+        const llama_adapter_lora * basis,
+        const void * data,
+        size_t data_size) {
+    if (!basis || !data || data_size < 8) {
+        return nullptr;
+    }
+    try {
+        const auto * bytes = static_cast<const uint8_t *>(data);
+        auto * core = new llama_adapter_shared_basis_core();
+        if (std::memcmp(bytes, "GGUF", 4) == 0) {
+            FILE * fp = tmpfile();
+            if (!fp) {
+                delete core;
+                return nullptr;
+            }
+            fwrite(bytes, 1, data_size, fp);
+            rewind(fp);
+            load_shared_basis_core_gguf(basis, fp, *core);
+            fclose(fp);
+        } else {
+            load_shared_basis_core_safetensors(basis, bytes, data_size, *core);
+        }
+        return core;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to load shared-basis core from memory: %s\n", __func__, err.what());
+        return nullptr;
+    }
+}
+
+void llama_adapter_shared_basis_core_free(llama_adapter_shared_basis_core * core) {
+    delete core;
 }

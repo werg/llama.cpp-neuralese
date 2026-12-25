@@ -62,7 +62,18 @@ void rl_request_parse(const json & data, rl_request & out) {
     }
     if (data.contains("x_natlang_adapters") && !data.at("x_natlang_adapters").is_null() &&
             !(data.at("x_natlang_adapters").is_array() && data.at("x_natlang_adapters").empty())) {
-        throw std::invalid_argument("natlang adapter IDs are not served here; select LoRA adapters with \"lora\"");
+        bool all_shared_basis = data.at("x_natlang_adapters").is_array();
+        if (all_shared_basis) {
+            for (const auto & e : data.at("x_natlang_adapters")) {
+                if (!e.is_object() || !e.contains("shared_basis_cores") || !e.at("shared_basis_cores").is_string()) {
+                    all_shared_basis = false;
+                    break;
+                }
+            }
+        }
+        if (!all_shared_basis) {
+            throw std::invalid_argument("natlang adapter IDs are not served here; select LoRA adapters with \"lora\" or pass \"shared_basis_cores\"");
+        }
     }
 }
 

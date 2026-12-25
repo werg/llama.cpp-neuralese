@@ -126,6 +126,10 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
 
+        build_pm_retrieve(inpL, il);
+        ggml_tensor * pm_kv_edit = nullptr;
+        inpL = build_pm_layer(inpL, il, &pm_kv_edit);
+
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -142,6 +146,8 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
             // compute Q and K and RoPE them
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
+
+            build_pm_kv_add(Kcur, Vcur, pm_kv_edit);
 
             Qcur = ggml_rope_ext(
                     ctx0, Qcur, inp_pos, rope_factors,
@@ -174,6 +180,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            build_pm_crop_out(inp_out_ids);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
@@ -233,6 +240,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
             LLM_NORM_RMS, -1);
 
     cb(cur, "result_norm", -1);
+    cur = build_pm_memory_token_read(cur);
     res->t_embd = cur;
 
     if constexpr (!embed) {

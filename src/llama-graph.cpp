@@ -387,6 +387,119 @@ bool llm_graph_input_lora_scales::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_shared_basis_cores::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+    auto seq_of = [&](int64_t t) { return ubatch->seq_id[t][0]; };
+
+    std::vector<int64_t> out_rows;
+    bool computed_out_rows = false;
+    auto ensure_out_rows = [&]() {
+        if (computed_out_rows) return;
+        out_rows.reserve(n_outputs);
+        for (int64_t t = 0; t < n_tokens && (int64_t) out_rows.size() < (int64_t) n_outputs; ++t) {
+            if ((int64_t) n_outputs == n_tokens || (ubatch->output && ubatch->output[t])) {
+                out_rows.push_back(t);
+            }
+        }
+        GGML_ASSERT(out_rows.size() == n_outputs);
+        computed_out_rows = true;
+    };
+
+    for (const auto & e : entries) {
+        if (!e.cores) continue;
+        GGML_ASSERT(ggml_backend_buffer_is_host(e.cores->buffer));
+        llama_adapter_lora * adapter = loras_seq->adapters[e.adapter_idx];
+        const llama_adapter_lora_weight * lw = adapter->get_weight(e.tensor_name);
+        const size_t mat_elems = (size_t) (e.r_r * e.r_l);
+        float * data = (float *) e.cores->data;
+
+        const int64_t n_cols = e.is_output ? (int64_t) n_outputs : n_tokens;
+        if (e.is_output) {
+            ensure_out_rows();
+        }
+        for (int64_t col = 0; col < n_cols; ++col) {
+            const int64_t tok_idx = e.is_output ? out_rows[(size_t) col] : col;
+            const llama_seq_id sid = seq_of(tok_idx);
+            float * dst = data + (size_t) col * mat_elems;
+            const float * dyn = loras_seq->get_seq_core(adapter, sid, e.tensor_name);
+            if (dyn != nullptr) {
+                std::memcpy(dst, dyn, mat_elems * sizeof(float));
+            } else if (lw && !lw->c_host.empty()) {
+                const float sc = loras_seq->get(sid, e.adapter_idx);
+                if (sc != 0.0f) {
+                    for (size_t j = 0; j < mat_elems; ++j) {
+                        dst[j] = lw->c_host[j] * sc;
+                    }
+                } else {
+                    std::memset(dst, 0, mat_elems * sizeof(float));
+                }
+            } else {
+                std::memset(dst, 0, mat_elems * sizeof(float));
+            }
+        }
+    }
+}
+
+bool llm_graph_input_shared_basis_cores::can_reuse(const llm_graph_params & params) {
+    if (loras_seq != params.loras_seq) {
+        return false;
+    }
+    for (const auto & e : entries) {
+        if (!e.cores) continue;
+        const int64_t expected_cols = e.is_output ? (int64_t) params.n_outputs : (int64_t) params.ubatch.n_tokens;
+        if (e.cores->ne[2] != expected_cols) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llm_graph_input_pos_mem::set_input(const llama_ubatch * ubatch) {
+    const int64_t n_tokens = ubatch->n_tokens;
+    auto fill_row = [&](int32_t * dst, int64_t t) {
+        const llama_seq_id sid = ubatch->seq_id[t][0];
+        const bool en = (pm != nullptr && pm->enabled.load(std::memory_order_relaxed)) &&
+                        (seq_state == nullptr || seq_state->is_enabled(sid));
+        const int32_t tok_id = ubatch->token ? (int32_t) ubatch->token[t] : -1;
+        // Decode step: single token per sequence and past position 0 (or single-token step)
+        const int32_t is_dec = (ubatch->n_seq_tokens == 1 && ubatch->pos && ubatch->pos[t] > 0) ? 1 : 0;
+        dst[0] = (int32_t) sid;
+        dst[1] = en ? 1 : 0;
+        dst[2] = tok_id;
+        dst[3] = is_dec;
+    };
+
+    if (meta) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(meta->buffer));
+        int32_t * data = (int32_t *) meta->data;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            fill_row(data + 4 * t, t);
+        }
+    }
+    if (meta_out) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(meta_out->buffer));
+        int32_t * data = (int32_t *) meta_out->data;
+        std::vector<int64_t> rows;
+        rows.reserve(n_outputs);
+        for (int64_t t = 0; t < n_tokens && (int64_t) rows.size() < (int64_t) n_outputs; ++t) {
+            if ((int64_t) n_outputs == n_tokens || (ubatch->output && ubatch->output[t])) {
+                rows.push_back(t);
+            }
+        }
+        GGML_ASSERT(rows.size() == n_outputs);
+        for (size_t o = 0; o < rows.size(); ++o) {
+            fill_row(data + 4 * o, rows[o]);
+        }
+    }
+}
+
+bool llm_graph_input_pos_mem::can_reuse(const llm_graph_params & params) {
+    bool res = (pm == params.pos_mem) && (seq_state == params.pos_mem_state);
+    res &= !meta     || meta->ne[1]     == params.ubatch.n_tokens;
+    res &= !meta_out || meta_out->ne[1] == params.n_outputs;
+    return res;
+}
+
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
 
@@ -1547,6 +1660,7 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
     hdmd_inputs.clear();
+    pm_op_ctxs.clear();
 
     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
 
@@ -1712,6 +1826,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     production       (params.production),
     prec_policy      (params.prec_policy),
     hdmd             (params.hdmd),
+    pos_mem          (params.pos_mem),
+    pos_mem_state    (params.pos_mem_state),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -1760,6 +1876,160 @@ ggml_tensor * llm_graph_context::build_lora_seq_scale(size_t i, int64_t n_cols) 
     }
 
     return ggml_view_2d(ctx0, *src, 1, n_cols, ggml_element_size(*src), i*(*src)->nb[1]);
+}
+
+ggml_tensor * llm_graph_context::build_lora_seq_shared_core(
+        size_t i,
+        ggml_tensor * w,
+        int64_t r_r,
+        int64_t r_l,
+        int64_t n_cols) const {
+    if (!inp_sb_cores) {
+        auto inp = std::make_unique<llm_graph_input_shared_basis_cores>(loras_seq, n_outputs);
+        inp_sb_cores = inp.get();
+        res->add_input(std::move(inp));
+    }
+
+    const bool is_output = (n_cols != n_tokens);
+    GGML_ASSERT(n_cols == n_tokens || n_cols == n_outputs);
+
+    ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, r_r, r_l, n_cols);
+    ggml_set_input(t);
+    ggml_format_name(t, "inp_sb_core_%zu_%s", i, w->name);
+    inp_sb_cores->entries.push_back({ i, std::string(w->name), r_r, r_l, is_output, t });
+    return t;
+}
+
+ggml_tensor * llm_graph_context::build_pm_meta(int64_t n_cols) const {
+    if (!inp_pos_mem) {
+        auto inp = std::make_unique<llm_graph_input_pos_mem>(pos_mem, pos_mem_state, n_outputs);
+        inp_pos_mem = inp.get();
+        res->add_input(std::move(inp));
+    }
+    ggml_tensor ** dst = nullptr;
+    if (n_cols == n_tokens) {
+        dst = &inp_pos_mem->meta;
+    } else if (n_cols == n_outputs) {
+        dst = &inp_pos_mem->meta_out;
+    } else {
+        GGML_ABORT("Position-Memory: unexpected column count %lld (n_tokens=%lld, n_outputs=%lld)",
+                (long long) n_cols, (long long) n_tokens, (long long) n_outputs);
+    }
+    if (*dst == nullptr) {
+        *dst = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, n_cols);
+        ggml_set_input(*dst);
+        ggml_set_name(*dst, n_cols == n_tokens ? "inp_pm_meta" : "inp_pm_meta_out");
+    }
+    return *dst;
+}
+
+void llm_graph_context::build_pm_retrieve(ggml_tensor * cur, int il) const {
+    if (!pos_mem || il != pos_mem->query_layer) {
+        return;
+    }
+    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    ggml_tensor * meta  = build_pm_meta(n_tokens);
+    ggml_tensor * args[2] = { cur_c, meta };
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
+    pm_retrieved = ggml_custom_4d(
+            ctx0, GGML_TYPE_F32, pos_mem->value_dim, n_tokens, 1, 1,
+            args, 2, llama_pm_custom_retrieve, GGML_N_TASKS_MAX, op_ctx);
+    ggml_set_name(pm_retrieved, "pm_retrieved");
+
+    if (pos_mem->ffn_hyperlora.active) {
+        ggml_tensor * z_args[1] = { pm_retrieved };
+        auto * z_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
+        pm_ffn_z = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, pos_mem->ffn_hyperlora.context_dim, n_tokens, 1, 1,
+                z_args, 1, llama_pm_custom_encode_z, GGML_N_TASKS_MAX, z_ctx);
+        ggml_set_name(pm_ffn_z, "pm_ffn_z");
+        pm_ffn_z_out = nullptr;
+    }
+}
+
+ggml_tensor * llm_graph_context::build_pm_layer(ggml_tensor * cur, int il, ggml_tensor ** kv_edit_out) const {
+    if (kv_edit_out) {
+        *kv_edit_out = nullptr;
+    }
+    if (!pos_mem || !pm_retrieved || !pos_mem->has_layer_reader(il)) {
+        return cur;
+    }
+    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    ggml_tensor * meta  = build_pm_meta(n_tokens);
+    ggml_tensor * args[3] = { cur_c, pm_retrieved, meta };
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
+    if (pos_mem->is_layer_residual(il)) {
+        ggml_tensor * edited = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, pos_mem->hidden_dim, n_tokens, 1, 1,
+                args, 3, llama_pm_custom_layer_residual, GGML_N_TASKS_MAX, op_ctx);
+        ggml_format_name(edited, "pm_residual_%d", il);
+        return edited;
+    }
+    if (pos_mem->is_layer_kv(il) && kv_edit_out) {
+        ggml_tensor * kv_edit = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, pos_mem->head_dim, pos_mem->kv_heads, 2, n_tokens,
+                args, 3, llama_pm_custom_layer_kv, GGML_N_TASKS_MAX, op_ctx);
+        ggml_format_name(kv_edit, "pm_kv_%d", il);
+        *kv_edit_out = kv_edit;
+    }
+    return cur;
+}
+
+void llm_graph_context::build_pm_kv_add(ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * kv_edit) const {
+    if (!kv_edit || !pos_mem) {
+        return;
+    }
+    const int64_t hd = pos_mem->head_dim;
+    const int64_t nh = pos_mem->kv_heads;
+    ggml_tensor * dk = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_edit, hd, nh, n_tokens, kv_edit->nb[1], kv_edit->nb[3], 0));
+    ggml_tensor * dv = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_edit, hd, nh, n_tokens, kv_edit->nb[1], kv_edit->nb[3], kv_edit->nb[2]));
+    k = ggml_add(ctx0, k, dk);
+    v = ggml_add(ctx0, v, dv);
+}
+
+void llm_graph_context::build_pm_crop_out(ggml_tensor * inp_out_ids) const {
+    if (!pos_mem || !pm_ffn_z || !inp_out_ids) {
+        return;
+    }
+    pm_ffn_z_out = ggml_get_rows(ctx0, pm_ffn_z, inp_out_ids);
+}
+
+ggml_tensor * llm_graph_context::build_pm_ffn_delta(ggml_tensor * x, int il, bool is_up) const {
+    if (!pos_mem || !pm_ffn_z || !pos_mem->ffn_hyperlora.has_layer(il)) {
+        return nullptr;
+    }
+    const int64_t n_cols = x->ne[1];
+    ggml_tensor * z_use = (n_cols == n_tokens) ? pm_ffn_z : pm_ffn_z_out;
+    if (!z_use) {
+        return nullptr;
+    }
+    ggml_tensor * x_c  = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+    ggml_tensor * z_c  = ggml_is_contiguous(z_use) ? z_use : ggml_cont(ctx0, z_use);
+    ggml_tensor * meta = build_pm_meta(n_cols);
+    ggml_tensor * args[3] = { x_c, z_c, meta };
+    const int64_t d_out = is_up ? pos_mem->ffn_hyperlora.ff_dim : pos_mem->ffn_hyperlora.hidden_dim;
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, is_up });
+    ggml_tensor * delta = ggml_custom_4d(
+            ctx0, GGML_TYPE_F32, d_out, n_cols, 1, 1,
+            args, 3, llama_pm_custom_ffn_delta, GGML_N_TASKS_MAX, op_ctx);
+    ggml_format_name(delta, is_up ? "pm_ffn_up_%d" : "pm_ffn_down_%d", il);
+    return delta;
+}
+
+ggml_tensor * llm_graph_context::build_pm_memory_token_read(ggml_tensor * cur) const {
+    if (!pos_mem || !pos_mem->mtr.active) {
+        return cur;
+    }
+    const int64_t n_cols = cur->ne[1];
+    ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    ggml_tensor * meta  = build_pm_meta(n_cols);
+    ggml_tensor * args[2] = { cur_c, meta };
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, -1, true });
+    ggml_tensor * out = ggml_custom_4d(
+            ctx0, GGML_TYPE_F32, pos_mem->hidden_dim, n_cols, 1, 1,
+            args, 2, llama_pm_custom_mtr, GGML_N_TASKS_MAX, op_ctx);
+    ggml_set_name(out, "pm_mtr_out");
+    return out;
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(
@@ -1822,10 +2092,20 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        ggml_tensor * ab_cur = nullptr;
+        if (lora.first->is_shared_basis) {
+            if (lw->c == nullptr) {
+                continue;
+            }
+            ggml_tensor * h = ggml_mul_mat(ctx0, lw->a, cur);
+            ggml_tensor * z = ggml_mul_mat(ctx0, lw->c, h);
+            ab_cur = ggml_mul_mat(ctx0, lw->b, z);
+        } else {
+            ab_cur = ggml_mul_mat(
+                    ctx0, lw->b,
+                    ggml_mul_mat(ctx0, lw->a, cur)
+                    );
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -1836,6 +2116,26 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             llama_adapter_lora * adapter = loras_seq->adapters[i];
             llama_adapter_lora_weight * lw = adapter->get_weight(w);
             if (lw == nullptr) {
+                continue;
+            }
+
+            if (adapter->is_shared_basis) {
+                // Shared-Basis LoRA per-sequence: h = x @ V ([r_r, n_cols]), z = h @ C_seq^T ([r_l, n_cols]), delta = z @ U^T ([out, n_cols])
+                ggml_tensor * h = ggml_mul_mat(ctx0, lw->a, cur);
+                const int64_t n_cols = ggml_nrows(h);
+                const int64_t r_r    = lw->r_r();
+                const int64_t r_l    = lw->r_l();
+                ggml_tensor * c_tok  = build_lora_seq_shared_core(i, w, r_r, r_l, n_cols);
+                ggml_tensor * h_3d   = ggml_reshape_3d(ctx0, h, r_r, 1, n_cols);
+                ggml_tensor * z_3d   = ggml_mul_mat(ctx0, c_tok, h_3d);
+                ggml_tensor * z_2d   = ggml_reshape_2d(ctx0, z_3d, r_l, n_cols);
+                ggml_tensor * delta  = ggml_mul_mat(ctx0, lw->b, z_2d);
+                const float alpha_scale = lw->get_scale(adapter->alpha, 1.0f);
+                if (alpha_scale != 1.0f) {
+                    delta = ggml_scale(ctx0, delta, alpha_scale);
+                }
+                delta = ggml_reshape(ctx0, delta, res);
+                res = ggml_add(ctx0, res, delta);
                 continue;
             }
 
@@ -2192,6 +2492,12 @@ ggml_tensor * llm_graph_context::build_ffn(
         cb(tmp, "ffn_up_s", il);
     }
 
+    if (up && il >= 0) {
+        if (ggml_tensor * pm_up = build_pm_ffn_delta(cur, il, /* is_up = */ true)) {
+            tmp = ggml_add(ctx0, tmp, pm_up);
+        }
+    }
+
     if (gate) {
         switch (type_gate) {
             case LLM_FFN_SEQ:
@@ -2337,10 +2643,16 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        ggml_tensor * ffn_hid = cur;
         cur = build_lora_mm(down, cur);
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
             // GLM4, GLM4_MOE, and JAIS2 seem to have numerical issues with half-precision accumulators
             ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
+        if (il >= 0) {
+            if (ggml_tensor * pm_dn = build_pm_ffn_delta(ffn_hid, il, /* is_up = */ false)) {
+                cur = ggml_add(ctx0, cur, pm_dn);
+            }
         }
     }
 

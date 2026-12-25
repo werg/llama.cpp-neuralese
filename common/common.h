@@ -12,6 +12,8 @@
 #include <list>
 #include <set>
 #include <sstream>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -543,6 +545,12 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
+    // natlang Position-Memory (--position-memory-dir)
+    std::string position_memory_dir;
+    std::string position_memory_scope;
+    int32_t     position_memory_top_k     = 0;
+    float       position_memory_threshold = std::numeric_limits<float>::quiet_NaN();
+
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
@@ -1014,6 +1022,13 @@ struct common_init_result {
     void reset_samplers();
 
     std::vector<llama_adapter_lora_ptr> & lora();
+
+    llama_position_memory * position_memory();
+    bool load_position_memory(
+            const std::string & path_dir_or_gguf,
+            const std::string & scope = "",
+            int32_t top_k_override = 0,
+            float threshold_override = std::numeric_limits<float>::quiet_NaN());
 
 private:
     struct impl;

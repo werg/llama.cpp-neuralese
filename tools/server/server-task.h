@@ -80,6 +80,20 @@ struct server_control_response {
     int32_t                        n_predict = -1; // text tokens and audio frames, -1: until the context is full
 };
 
+struct task_shared_basis_core {
+    int         adapter_id = -1; // -1: first loaded shared-basis adapter
+    std::string id;
+    std::string path;
+    float       scale      = 1.0f;
+
+    bool operator==(const task_shared_basis_core & o) const {
+        return adapter_id == o.adapter_id && id == o.id && path == o.path && scale == o.scale;
+    }
+    bool operator!=(const task_shared_basis_core & o) const {
+        return !(*this == o);
+    }
+};
+
 struct task_params {
     bool stream          = false;
     bool include_usage   = false;
@@ -101,6 +115,12 @@ struct task_params {
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
 
     std::map<int, float> lora; // mapping adapter ID -> scale
+
+    // natlang Shared-Basis LoRA per-request core stack (x_natlang_adapters / lora[*].shared_basis_cores)
+    std::vector<task_shared_basis_core> shared_basis_cores;
+
+    // natlang Position-Memory per-request override (x_natlang_position_memory; nullopt = server default)
+    std::optional<bool> position_memory;
 
     // natlang guided generation (server-guidance.h), if the request asks for it
     std::optional<server_guide_settings> guidance;
@@ -494,6 +514,9 @@ struct server_task_result_cmpl_final : server_task_result {
     json rl_capture;
     json native_failure;
     std::string native_failure_text;
+
+    // natlang Position-Memory per-request telemetry (x_natlang_position_memory); null when Position-Memory not loaded
+    json position_memory;
 
     // response formatting
     bool               verbose  = false;

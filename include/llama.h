@@ -762,6 +762,123 @@ extern "C" {
             const float * scales,
             size_t n_scales);
 
+    //
+    // Shared-Basis LoRA (x @ V @ C^T @ U^T) with per-sequence dynamic [r_l, r_r] core matrices C
+    //
+
+    struct llama_adapter_shared_basis_core;
+
+    // Returns true if this adapter was loaded as a shared-basis adapter (adapter.type == "shared_basis" or has .lora_c).
+    LLAMA_API bool llama_adapter_lora_is_shared_basis(const struct llama_adapter_lora * adapter);
+
+    // Load per-target [r_l, r_r] shared-basis core matrices C from a GGUF or safetensors file matching `basis`.
+    // Returns nullptr on error. Free with llama_adapter_shared_basis_core_free().
+    LLAMA_API struct llama_adapter_shared_basis_core * llama_adapter_shared_basis_core_init(
+            const struct llama_adapter_lora * basis,
+            const char * path_cores);
+
+    // Load per-target [r_l, r_r] shared-basis core matrices C from an in-memory GGUF or safetensors buffer.
+    LLAMA_API struct llama_adapter_shared_basis_core * llama_adapter_shared_basis_core_init_from_memory(
+            const struct llama_adapter_lora * basis,
+            const void * data,
+            size_t data_size);
+
+    LLAMA_API void llama_adapter_shared_basis_core_free(struct llama_adapter_shared_basis_core * core);
+
+    // Bind a per-sequence linear stack of shared-basis cores onto a registered per-sequence shared-basis adapter:
+    //   C_seq = sum_{k=0}^{n_cores-1} scales[k] * cores[k]
+    // Pass n_cores == 0 (or cores == NULL) to clear dynamic cores for seq_id (zero delta).
+    // Returns 0 on success, -1 if `basis` is not registered for per-sequence execution or is not a shared basis.
+    LLAMA_API int32_t llama_set_adapter_shared_basis_seq_cores(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            struct llama_adapter_lora * basis,
+            struct llama_adapter_shared_basis_core * const * cores,
+            const float * scales,
+            size_t n_cores);
+
+    //
+    // Position-Memory (PositionReader + MatchVerifier + FFN HyperLoRA + FWEM MemoryTokenReader)
+    //
+
+    struct llama_position_memory;
+
+    struct llama_position_memory_info {
+        bool     active;
+        bool     enabled;
+        int32_t  query_layer;
+        int32_t  top_k;
+        float    threshold;
+        int64_t  kb_records;
+        int64_t  total_hits;
+        int64_t  total_tokens;
+        int64_t  total_queries;
+        int64_t  total_memory_token_reads;
+        bool     ffn_lora_active;
+        int32_t  ffn_lora_rank;
+        float    ffn_lora_gate_scale;
+        float    ffn_lora_norm;
+        bool     memory_token_reader_active;
+        float    embedding_rms;
+        float    embed_rms_target; // < 0 if unset
+        char     directory[512];
+        char     scope[128];
+        char     decoder_identity[256];
+        char     cache_identity[128];
+    };
+
+    struct llama_position_memory_seq_stats {
+        int64_t hits;
+        int64_t tokens;
+        int64_t memory_token_reads;
+    };
+
+    // Load a Position-Memory artifact bundle from a directory (containing position-memory.gguf and optional kb.bin)
+    // or directly from a position-memory.gguf file.
+    // `scope`: optional scope label override (NULL to keep bundle metadata).
+    // `top_k_override`: > 0 to override bundle top_k, <= 0 to keep bundle default.
+    // `threshold_override`: finite value in [-1, 1] to override bundle threshold, NaN to keep bundle default.
+    LLAMA_API struct llama_position_memory * llama_position_memory_init(
+            const struct llama_model * model,
+            const char * path_dir_or_gguf,
+            const char * scope,
+            int32_t top_k_override,
+            float threshold_override);
+
+    LLAMA_API void llama_position_memory_free(struct llama_position_memory * pm);
+
+    // Attach (or detach with pm == NULL) a loaded Position-Memory runtime onto a context.
+    LLAMA_API void llama_set_position_memory(
+            struct llama_context * ctx,
+            struct llama_position_memory * pm);
+
+    // Global runtime enable/disable switch on the loaded Position-Memory object (default: true).
+    LLAMA_API void llama_position_memory_set_enabled(
+            struct llama_position_memory * pm,
+            bool enabled);
+
+    // Per-sequence enable/disable override (default: true, matching x_natlang_position_memory).
+    LLAMA_API void llama_position_memory_set_seq_enabled(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            bool enabled);
+
+    // Reset per-sequence hit counters and FWEM memory-token read session state (call at start of a new request).
+    LLAMA_API void llama_position_memory_reset_seq(
+            struct llama_context * ctx,
+            llama_seq_id seq_id);
+
+    // Read per-sequence Position-Memory counters accumulated since last reset.
+    LLAMA_API void llama_position_memory_get_seq_stats(
+            const struct llama_context * ctx,
+            llama_seq_id seq_id,
+            struct llama_position_memory_seq_stats * out);
+
+    // Read global Position-Memory health & telemetry snapshot (for /v1/neuralese/info and /health).
+    LLAMA_API void llama_position_memory_get_info(
+            const struct llama_position_memory * pm,
+            struct llama_position_memory_info * out);
+
     // Native state spans: exact per-layer stored state imported from outside the model (Neuralese shared-state
     // spans, e.g. tuned soft instructions). Registers n_tokens positions and returns the first of n_tokens
     // consecutive virtual token IDs (>= llama_vocab_n_tokens) that stand for them in batches. For a virtual token,

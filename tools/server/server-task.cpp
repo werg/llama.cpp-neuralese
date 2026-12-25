@@ -361,6 +361,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         res["content"]                 = native_failure_text;
         res["x_natlang_native_failure"] = native_failure;
     }
+    if (!position_memory.is_null()) {
+        res["x_natlang_position_memory"] = position_memory;
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -408,6 +411,9 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
+    }
+    if (!position_memory.is_null()) {
+        res["x_natlang_position_memory"] = position_memory;
     }
 
     return res;
@@ -563,6 +569,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (!native_failure.is_null()) {
         res["x_natlang_native_failure"] = native_failure;
     }
+    if (!position_memory.is_null()) {
+        res["x_natlang_position_memory"] = position_memory;
+    }
 
     return res;
 }
@@ -648,6 +657,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
                 }
             }
         }
+    }
+    if (!position_memory.is_null()) {
+        deltas.back()["x_natlang_position_memory"] = position_memory;
     }
 
     // extra fields for debugging purposes

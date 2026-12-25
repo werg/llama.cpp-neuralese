@@ -103,7 +103,8 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
     auto build_attn_block = [&model, this](ggml_tensor * cur_in,
                                            ggml_tensor * inp_pos,
                                            auto *        inp_attn,
-                                           int           il) -> ggml_tensor * {
+                                           int           il,
+                                           ggml_tensor * pm_kv_edit) -> ggml_tensor * {
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         const int64_t n_head_il   = hparams.n_head(il);
         const int64_t n_head_kv   = hparams.n_head_kv(il);
@@ -129,6 +130,9 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
         // native state spans: virtual tokens store their imported key (pre-RoPE) and value, in full and sliding layers
         k = build_state_span(k, il, llm_graph_input_state_span::KIND_K);
         v = build_state_span(v, il, llm_graph_input_state_span::KIND_V);
+
+        // Position-Memory KV edit applies after K-norm and before RoPE, matching shared_state.py and SGLang
+        build_pm_kv_add(k, v, pm_kv_edit);
 
         q = ggml_rope_ext(ctx0, q, inp_pos, rope_factors, n_rot_l, rope_type, n_ctx_orig,
                           freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
@@ -174,6 +178,10 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = cur;
 
+        build_pm_retrieve(cur, il);
+        ggml_tensor * pm_kv_edit = nullptr;
+        cur = build_pm_layer(cur, il, &pm_kv_edit);
+
         auto * prev_cur = cur;
 
         cur = build_norm(cur, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
@@ -187,9 +195,9 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
                 cur = build_lfm_shortconv(model, mctx_recr, inp_hybrid->get_recr(), cur, il);
             }
         } else if constexpr (decision) {
-            cur = build_attn_block(cur, inp_pos, inp_attn, il);
+            cur = build_attn_block(cur, inp_pos, inp_attn, il, pm_kv_edit);
         } else {
-            cur = build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il);
+            cur = build_attn_block(cur, inp_pos, inp_hybrid->get_attn(), il, pm_kv_edit);
         }
 
         if (model.layers[il].attn_post_norm) {
@@ -200,6 +208,7 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
         if (il == n_layer - 1 && inp_out_ids) {
             cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
             prev_cur = ggml_get_rows(ctx0, prev_cur, inp_out_ids);
+            build_pm_crop_out(inp_out_ids);
         }
 
         cur = ggml_add(ctx0, prev_cur, cur);
@@ -226,6 +235,7 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+    cur = build_pm_memory_token_read(cur);
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur, model.output_s);

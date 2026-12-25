@@ -425,6 +425,10 @@ struct server_slot {
     bool lora_per_seq = false; // adapters are applied with per-sequence scales (--lora-per-sequence)
     int32_t alora_invocation_start = -1;
 
+    // natlang Shared-Basis LoRA per-slot dynamic core binding and Position-Memory toggle
+    std::vector<task_shared_basis_core> shared_basis_cores;
+    bool pos_mem_enabled = true;
+
     // sampling
     json json_schema;
 
@@ -1180,6 +1184,74 @@ public:
         metrics.reset_bucket();
     }
 
+    json get_position_memory_health() const {
+        if (!llama_init) {
+            return nullptr;
+        }
+        const llama_position_memory * pm = llama_init->position_memory();
+        if (!pm) {
+            return nullptr;
+        }
+        llama_position_memory_info info;
+        llama_position_memory_get_info(pm, &info);
+        const double hit_rate = info.total_tokens > 0 ? ((double) info.total_hits / (double) info.total_tokens) : 0.0;
+        json out = {
+            { "position_memory_active",     info.active && info.enabled },
+            { "position_memory_dir",        std::string(info.directory) },
+            { "position_memory_hits",       info.total_hits },
+            { "position_memory_tokens",     info.total_tokens },
+            { "position_memory_queries",    info.total_queries },
+            { "position_memory_hit_rate",   hit_rate },
+            { "ffn_lora_active",            info.ffn_lora_active },
+            { "ffn_lora_rank",              info.ffn_lora_rank },
+            { "ffn_lora_gate_scale",        info.ffn_lora_gate_scale },
+            { "ffn_lora_norm",              info.ffn_lora_norm },
+            { "memory_token_reader_active", info.memory_token_reader_active },
+            { "memory_token_reads",         info.total_memory_token_reads },
+            { "embedding_rms",              info.embedding_rms >= 0.0f ? json(info.embedding_rms) : json(nullptr) },
+            { "embed_rms_target",           info.embed_rms_target >= 0.0f ? json(info.embed_rms_target) : json(nullptr) },
+            { "query_layer",                info.query_layer },
+            { "scope",                      std::string(info.scope) },
+            { "top_k",                      info.top_k },
+            { "threshold",                  info.threshold },
+            { "kb_records",                 info.kb_records },
+            { "decoder_identity",           info.decoder_identity[0] ? json(std::string(info.decoder_identity)) : json(nullptr) },
+            { "cache_identity",             std::string(info.cache_identity) },
+        };
+        return out;
+    }
+
+    bool load_position_memory(
+            const std::string & path_dir_or_gguf,
+            const std::string & scope,
+            int32_t top_k_override,
+            float threshold_override) {
+        if (!llama_init) {
+            return false;
+        }
+        const bool ok = llama_init->load_position_memory(path_dir_or_gguf, scope, top_k_override, threshold_override);
+        if (ok) {
+            for (auto & slot : slots) {
+                slot.prompt_clear();
+            }
+            if (params_base.cache_idle_slots && llama_init->position_memory() != nullptr) {
+                params_base.cache_idle_slots = false;
+            }
+        }
+        return ok;
+    }
+
+    bool set_position_memory_enabled(bool enabled) {
+        if (!llama_init || !llama_init->position_memory()) {
+            return false;
+        }
+        llama_position_memory_set_enabled(llama_init->position_memory(), enabled);
+        for (auto & slot : slots) {
+            slot.prompt_clear();
+        }
+        return true;
+    }
+
     // shared /v1/neuralese/info JSON builder (used by HTTP route and wllama)
     json get_neuralese_info(bool include_rl_binding = true) const {
         const auto & reg = *native_registry;
@@ -1196,8 +1268,22 @@ public:
             native["role_marker_ids"] = json::array({ native_markers.produce_open, native_markers.produce_close,
                                                       reg.consume_open, reg.consume_close });
         }
-        json caps = json::array({ "chat", "guidance", "guidance.check", "score", "store", "store.native-state" });
+        json caps = json::array({ "chat", "guidance", "guidance.check", "score", "store", "store.native-state", "native.shared_basis_lora" });
         json info = json::object();
+        info["native"] = {
+            { "shared_basis_lora", true },
+        };
+        const json pm_info = get_position_memory_health();
+        if (!pm_info.is_null()) {
+            info["position_memory"] = pm_info;
+            caps.push_back("native.position-memory");
+            if (pm_info.value("ffn_lora_active", false)) {
+                caps.push_back("native.position-memory.ffn-hyperlora");
+            }
+            if (pm_info.value("memory_token_reader_active", false)) {
+                caps.push_back("native.position-memory.memory-token-reader");
+            }
+        }
         if (native_produces) {
             // an RL actor (server-rl-capture.h): captured rollouts, structural recording and marker-failure recovery
             caps.push_back("rl.capture");
@@ -1238,6 +1324,48 @@ private:
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
+
+    struct shared_basis_core_deleter {
+        void operator()(llama_adapter_shared_basis_core * c) {
+            llama_adapter_shared_basis_core_free(c);
+        }
+    };
+    using shared_basis_core_ptr = std::unique_ptr<llama_adapter_shared_basis_core, shared_basis_core_deleter>;
+    // Cached loaded shared-basis cores keyed by (adapter_ptr_hex + "|" + path)
+    std::unordered_map<std::string, shared_basis_core_ptr> shared_basis_core_cache;
+
+    llama_adapter_lora * resolve_shared_basis_adapter(int adapter_id) const {
+        if (adapter_id >= 0) {
+            if ((size_t) adapter_id < params_base.lora_adapters.size()) {
+                llama_adapter_lora * a = params_base.lora_adapters[(size_t) adapter_id].ptr;
+                if (llama_adapter_lora_is_shared_basis(a)) {
+                    return a;
+                }
+            }
+            return nullptr;
+        }
+        for (const auto & la : params_base.lora_adapters) {
+            if (llama_adapter_lora_is_shared_basis(la.ptr)) {
+                return la.ptr;
+            }
+        }
+        return nullptr;
+    }
+
+    llama_adapter_shared_basis_core * get_or_load_shared_basis_core(llama_adapter_lora * basis, const std::string & path) {
+        const std::string key = std::to_string(reinterpret_cast<uintptr_t>(basis)) + "|" + path;
+        auto it = shared_basis_core_cache.find(key);
+        if (it != shared_basis_core_cache.end()) {
+            return it->second.get();
+        }
+        shared_basis_core_ptr loaded(llama_adapter_shared_basis_core_init(basis, path.c_str()));
+        if (!loaded) {
+            return nullptr;
+        }
+        llama_adapter_shared_basis_core * raw = loaded.get();
+        shared_basis_core_cache.emplace(key, std::move(loaded));
+        return raw;
+    }
 
     llama_context * ctx_tgt = nullptr;
 
@@ -1884,9 +2012,9 @@ private:
 
         metrics.init();
 
-        if (params_base.cache_idle_slots && !params_base.lora_adapters.empty()) {
-            // the prompt cache is not consulted with LoRA adapters (see get_available_slot)
-            SRV_WRN("%s", "--cache-idle-slots is not used with LoRA adapters, disabling\n");
+        if (params_base.cache_idle_slots && (!params_base.lora_adapters.empty() || (llama_init && llama_init->position_memory() != nullptr))) {
+            // the prompt cache is not consulted with LoRA adapters or Position-Memory (see get_available_slot)
+            SRV_WRN("%s", "--cache-idle-slots is not used with LoRA adapters or Position-Memory, disabling\n");
             params_base.cache_idle_slots = false;
         }
 
@@ -2114,9 +2242,8 @@ private:
             // cache prompts only for the tasks that reuse them
             update_cache = update_cache && !task.is_stateless();
 
-            // cached prompt states do not record the adapters they were computed with, so with LoRA adapters a
-            // restored state could serve a request with other adapters; each slot's own cache is checked instead
-            update_cache = update_cache && params_base.lora_adapters.empty();
+            // cached prompt states do not record the adapters or position-memory toggle they were computed with
+            update_cache = update_cache && params_base.lora_adapters.empty() && !(llama_init && llama_init->position_memory() != nullptr);
 
             if (update_cache) {
                 SRV_TRC("%s", "updating prompt cache\n");
@@ -2201,6 +2328,53 @@ private:
                     SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
                 }
                 slot.lora = task_loras;
+            }
+        }
+
+        // process per-request shared-basis cores (x_natlang_adapters / lora[*].shared_basis_cores)
+        {
+            if (!task.params.shared_basis_cores.empty()) {
+                if (!params_base.lora_per_sequence) {
+                    send_error(task, "shared_basis_cores requires a loaded --shared-basis adapter (per-sequence mode)",
+                               ERROR_TYPE_INVALID_REQUEST);
+                    return false;
+                }
+                for (const auto & spec : task.params.shared_basis_cores) {
+                    llama_adapter_lora * basis = resolve_shared_basis_adapter(spec.adapter_id);
+                    if (!basis) {
+                        send_error(task, "no loaded --shared-basis adapter matches request shared_basis_cores",
+                                   ERROR_TYPE_INVALID_REQUEST);
+                        return false;
+                    }
+                    if (!get_or_load_shared_basis_core(basis, spec.path)) {
+                        send_error(task, "failed to load shared_basis_cores file: " + spec.path,
+                                   ERROR_TYPE_INVALID_REQUEST);
+                        return false;
+                    }
+                }
+            }
+            if (task.params.shared_basis_cores != slot.shared_basis_cores) {
+                SLT_TRC(slot, "clearing cache for shared_basis_cores change (%zu -> %zu)\n",
+                        slot.shared_basis_cores.size(), task.params.shared_basis_cores.size());
+                slot.prompt_clear();
+                slot.shared_basis_cores = task.params.shared_basis_cores;
+            }
+        }
+
+        // process per-request Position-Memory enable/disable toggle (x_natlang_position_memory)
+        {
+            const bool req_pm_enabled = task.params.position_memory.value_or(true);
+            if (llama_init && llama_init->position_memory() != nullptr) {
+                if (req_pm_enabled != slot.pos_mem_enabled) {
+                    SLT_TRC(slot, "clearing cache for x_natlang_position_memory change (%d -> %d)\n",
+                            (int) slot.pos_mem_enabled, (int) req_pm_enabled);
+                    slot.prompt_clear();
+                }
+                slot.pos_mem_enabled = req_pm_enabled;
+                llama_position_memory_reset_seq(ctx_tgt, slot.id);
+                llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+            } else {
+                slot.pos_mem_enabled = req_pm_enabled;
             }
         }
 
@@ -3301,6 +3475,21 @@ private:
                 res->native_failure_text = common_detokenize(ctx_tgt, rl_failure_tokens(slot), false);
                 res->native_block_ids.clear();
             }
+        }
+
+        if (llama_init && llama_init->position_memory() != nullptr) {
+            llama_position_memory_info pm_info;
+            llama_position_memory_get_info(llama_init->position_memory(), &pm_info);
+            llama_position_memory_seq_stats seq_st;
+            llama_position_memory_get_seq_stats(ctx_tgt, slot.id, &seq_st);
+            res->position_memory = {
+                { "position_memory_active", slot.pos_mem_enabled && pm_info.enabled },
+                { "position_memory_hits",   seq_st.hits },
+                { "position_memory_tokens", seq_st.tokens },
+                { "memory_token_reads",     seq_st.memory_token_reads },
+                { "ffn_lora_active",        pm_info.ffn_lora_active },
+                { "ffn_lora_rank",          pm_info.ffn_lora_rank },
+            };
         }
 
         queue_results.send(std::move(res));
@@ -4649,7 +4838,7 @@ private:
             auto & alora_disabled_id = batch.alora_disabled_id;
 
             if (params_base.lora_per_sequence) {
-                // every slot's sequence carries its own adapter scales; slots of this batch may differ
+                // every slot's sequence carries its own adapter scales and shared-basis cores; slots of this batch may differ
                 for (auto & slot : slots) {
                     std::vector<float> scales;
                     scales.reserve(slot.lora.size());
@@ -4661,11 +4850,41 @@ private:
                     } else {
                         llama_set_adapter_lora_seq_scales(ctx_tgt, slot.id, nullptr, params_base.lora_adapters.size());
                     }
+
+                    // Bind per-sequence shared-basis cores per loaded shared-basis adapter
+                    for (const auto & la : params_base.lora_adapters) {
+                        if (!llama_adapter_lora_is_shared_basis(la.ptr)) {
+                            continue;
+                        }
+                        std::vector<llama_adapter_shared_basis_core *> core_ptrs;
+                        std::vector<float> core_scales;
+                        for (const auto & spec : slot.shared_basis_cores) {
+                            llama_adapter_lora * target_basis = resolve_shared_basis_adapter(spec.adapter_id);
+                            if (target_basis != la.ptr) {
+                                continue;
+                            }
+                            if (auto * c = get_or_load_shared_basis_core(la.ptr, spec.path)) {
+                                core_ptrs.push_back(c);
+                                core_scales.push_back(spec.scale);
+                            }
+                        }
+                        llama_set_adapter_shared_basis_seq_cores(
+                                ctx_tgt, slot.id, la.ptr,
+                                core_ptrs.empty() ? nullptr : core_ptrs.data(),
+                                core_scales.empty() ? nullptr : core_scales.data(),
+                                core_ptrs.size());
+                    }
                 }
             } else {
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
             // apply lora, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            }
+
+            if (llama_init && llama_init->position_memory() != nullptr) {
+                for (auto & slot : slots) {
+                    llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+                }
             }
 
             // if the lora is temporarily disabled for an alora, re-enable it
@@ -6518,6 +6737,22 @@ json server_context::get_neuralese_info(bool include_rl_binding) const {
     return impl->get_neuralese_info(include_rl_binding);
 }
 
+json server_context::get_position_memory_health() const {
+    return impl->get_position_memory_health();
+}
+
+bool server_context::load_position_memory(
+        const std::string & path_dir_or_gguf,
+        const std::string & scope,
+        int32_t top_k_override,
+        float threshold_override) {
+    return impl->load_position_memory(path_dir_or_gguf, scope, top_k_override, threshold_override);
+}
+
+bool server_context::set_position_memory_enabled(bool enabled) {
+    return impl->set_position_memory_enabled(enabled);
+}
+
 server_context_meta server_context::get_meta() const {
     auto bos_id = llama_vocab_bos(impl->vocab);
     auto eos_id = llama_vocab_eos(impl->vocab);
@@ -7051,12 +7286,17 @@ void server_routes::init_routes() {
         // error and loading states are handled by middleware
         auto res = create_response(true);
 
-        // this endpoint can be accessed during sleeping
-        // the next LOC is to avoid someone accidentally use ctx_server
-        bool ctx_server; // do NOT delete this line
-        GGML_UNUSED(ctx_server);
-
-        res->ok({{"status", "ok"}});
+        json body = { { "status", "ok" } };
+        if (!queue_tasks.is_sleeping()) {
+            const json pm = this->ctx_server.get_position_memory_health();
+            if (!pm.is_null() && pm.value("position_memory_active", false)) {
+                body["position_memory_active"] = true;
+                body["position_memory_hits"]   = pm.value("position_memory_hits", (int64_t) 0);
+                body["position_memory_tokens"] = pm.value("position_memory_tokens", (int64_t) 0);
+                body["position_memory"]        = pm;
+            }
+        }
+        res->ok(body);
         return res;
     };
 

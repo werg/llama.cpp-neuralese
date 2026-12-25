@@ -240,13 +240,81 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         }));
 
     add((new field_json("lora"))
-        ->set_desc("A list of LoRA adapters to apply to this request. Each entry must have `id` and `scale` fields. Adapters not listed default to scale 0.0")
+        ->set_desc("A list of LoRA adapters to apply to this request. Each entry must have `id` and `scale` fields (and optional `shared_basis_cores` path for shared-basis LoRA). Adapters not listed default to scale 0.0")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             const auto & lora = data.at("lora");
             if (!lora.is_array()) {
                 throw std::runtime_error("Error: 'lora' must be an array of objects with 'id' and 'scale' fields");
             }
-            ctx.params.lora = parse_lora_request(lora);
+            for (const auto & entry : lora) {
+                if (entry.is_object() && entry.contains("shared_basis_cores") && !entry.at("shared_basis_cores").is_null()) {
+                    const auto & sbc = entry.at("shared_basis_cores");
+                    if (!sbc.is_string() || sbc.get<std::string>().empty()) {
+                        throw std::invalid_argument("lora[].shared_basis_cores must be a non-empty file path string");
+                    }
+                    task_shared_basis_core spec;
+                    if (entry.contains("id") && entry.at("id").is_number_integer()) {
+                        spec.adapter_id = entry.at("id").get<int>();
+                        spec.id = std::to_string(spec.adapter_id);
+                    } else if (entry.contains("id") && entry.at("id").is_string()) {
+                        spec.id = entry.at("id").get<std::string>();
+                    }
+                    if (entry.contains("adapter_id") && entry.at("adapter_id").is_number_integer()) {
+                        spec.adapter_id = entry.at("adapter_id").get<int>();
+                    }
+                    spec.path  = sbc.get<std::string>();
+                    spec.scale = json_value(entry, "scale", 1.0f);
+                    ctx.params.shared_basis_cores.push_back(std::move(spec));
+                } else if (entry.is_object()) {
+                    int id      = json_value(entry, "id", -1);
+                    float scale = json_value(entry, "scale", 0.0f);
+                    ctx.params.lora[id] = scale;
+                }
+            }
+        }));
+
+    add((new field_json("x_natlang_adapters"))
+        ->set_desc("NatLang per-request adapter stack: entries with `shared_basis_cores` (file path to GGUF or safetensors core C) and optional `scale` / `id` / `adapter_id`")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto & arr = data.at("x_natlang_adapters");
+            if (arr.is_null()) {
+                return;
+            }
+            if (!arr.is_array()) {
+                throw std::invalid_argument("x_natlang_adapters must be an array");
+            }
+            for (const auto & entry : arr) {
+                if (!entry.is_object() || !entry.contains("shared_basis_cores") || !entry.at("shared_basis_cores").is_string() || entry.at("shared_basis_cores").get<std::string>().empty()) {
+                    throw std::invalid_argument("natlang adapter IDs without shared_basis_cores are not served here; select LoRA adapters with \"lora\" or pass \"shared_basis_cores\"");
+                }
+                task_shared_basis_core spec;
+                if (entry.contains("adapter_id") && entry.at("adapter_id").is_number_integer()) {
+                    spec.adapter_id = entry.at("adapter_id").get<int>();
+                }
+                if (entry.contains("id")) {
+                    if (entry.at("id").is_string()) {
+                        spec.id = entry.at("id").get<std::string>();
+                    } else if (entry.at("id").is_number_integer()) {
+                        spec.id = std::to_string(entry.at("id").get<int>());
+                    }
+                }
+                spec.path  = entry.at("shared_basis_cores").get<std::string>();
+                spec.scale = json_value(entry, "scale", 1.0f);
+                ctx.params.shared_basis_cores.push_back(std::move(spec));
+            }
+        }));
+
+    add((new field_json("x_natlang_position_memory"))
+        ->set_desc("Optional boolean per-request override for Position-Memory retrieval/injection (null = server default)")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto & val = data.at("x_natlang_position_memory");
+            if (val.is_null()) {
+                return;
+            }
+            if (!val.is_boolean()) {
+                throw std::invalid_argument("x_natlang_position_memory must be a boolean");
+            }
+            ctx.params.position_memory = val.get<bool>();
         }));
 
     // sequence breakers for DRY

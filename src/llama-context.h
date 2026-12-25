@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-position-memory.h"
 #include "llama-state-span.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -131,6 +132,17 @@ struct llama_context {
 
     void set_adapters_lora_per_seq(llama_adapter_lora ** adapters, size_t n_adapters);
     bool set_adapter_lora_seq_scales(llama_seq_id seq_id, const float * scales, size_t n_scales);
+    bool set_adapter_shared_basis_seq_cores(
+            llama_seq_id seq_id,
+            llama_adapter_lora * basis,
+            llama_adapter_shared_basis_core * const * cores,
+            const float * scales,
+            size_t n_cores);
+
+    void set_position_memory(llama_position_memory * pm);
+    void position_memory_set_seq_enabled(llama_seq_id seq_id, bool enabled);
+    void position_memory_reset_seq(llama_seq_id seq_id);
+    void position_memory_get_seq_stats(llama_seq_id seq_id, llama_position_memory_seq_stats * out) const;
 
     bool set_adapter_cvec(
             const float * data,
@@ -309,6 +321,9 @@ private:
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
     llama_adapter_loras_seq_ptr loras_seq; // null unless per-sequence adapters are registered
+
+    llama_position_memory * pos_mem = nullptr; // non-owning; attached via llama_set_position_memory
+    mutable llama_position_memory_seq_state pos_mem_state;
 
 public:
     llama_state_spans state_spans; // registered native state spans (llama_state_span_register)

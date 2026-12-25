@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-position-memory.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -270,6 +271,51 @@ public:
 
     const llama_adapter_loras_seq * loras_seq;
     const uint32_t n_outputs;
+};
+
+// per-token shared-basis core matrices C_seq [r_r, r_l, n_cols] for per-sequence shared-basis LoRA
+class llm_graph_input_shared_basis_cores : public llm_graph_input_i {
+public:
+    struct entry {
+        size_t        adapter_idx;
+        std::string   tensor_name;
+        int64_t       r_r;
+        int64_t       r_l;
+        bool          is_output;
+        ggml_tensor * cores = nullptr; // F32 [r_r, r_l, n_cols]
+    };
+
+    llm_graph_input_shared_basis_cores(const llama_adapter_loras_seq * loras_seq, uint32_t n_outputs)
+        : loras_seq(loras_seq), n_outputs(n_outputs) {}
+    virtual ~llm_graph_input_shared_basis_cores() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    std::vector<entry> entries;
+    const llama_adapter_loras_seq * loras_seq;
+    const uint32_t n_outputs;
+};
+
+// per-token Position-Memory metadata {seq_id, enabled, token_id, is_decode}
+class llm_graph_input_pos_mem : public llm_graph_input_i {
+public:
+    llm_graph_input_pos_mem(
+            const llama_position_memory * pm,
+            const llama_position_memory_seq_state * seq_state,
+            uint32_t n_outputs)
+        : pm(pm), seq_state(seq_state), n_outputs(n_outputs) {}
+    virtual ~llm_graph_input_pos_mem() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * meta     = nullptr; // I32 [4, n_tokens]
+    ggml_tensor * meta_out = nullptr; // I32 [4, n_outputs]
+
+    const llama_position_memory           * pm;
+    const llama_position_memory_seq_state * seq_state;
+    const uint32_t                          n_outputs;
 };
 
 class llm_graph_input_pos_bucket : public llm_graph_input_i {
@@ -885,6 +931,9 @@ struct llm_graph_params {
 
     const llama_hadamard * hdmd = nullptr;
 
+    llama_position_memory           * pos_mem       = nullptr;
+    llama_position_memory_seq_state * pos_mem_state = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -987,6 +1036,7 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             loras == other.loras &&
             loras_seq == other.loras_seq &&
+            pos_mem == other.pos_mem &&
             state_spans == other.state_spans &&
             production == other.production &&
             cross == other.cross;
@@ -1068,6 +1118,14 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
+
+    // Position-Memory custom-op userdata owned for the lifetime of this graph
+    std::vector<std::unique_ptr<llama_pm_op_ctx>> pm_op_ctxs;
+
+    llama_pm_op_ctx * add_pm_op_ctx(llama_pm_op_ctx ctx) {
+        pm_op_ctxs.push_back(std::make_unique<llama_pm_op_ctx>(ctx));
+        return pm_op_ctxs.back().get();
+    }
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
@@ -1167,9 +1225,17 @@ struct llm_graph_context {
     const llama_prec_policy * prec_policy;
 
     // created by the first per-sequence LoRA application in this graph
-    mutable llm_graph_input_lora_scales * inp_lora_scales = nullptr;
+    mutable llm_graph_input_lora_scales        * inp_lora_scales = nullptr;
+    mutable llm_graph_input_shared_basis_cores * inp_sb_cores    = nullptr;
 
     const llama_hadamard * hdmd;
+
+    llama_position_memory           * pos_mem;
+    llama_position_memory_seq_state * pos_mem_state;
+    mutable llm_graph_input_pos_mem * inp_pos_mem  = nullptr;
+    mutable ggml_tensor             * pm_retrieved = nullptr; // F32 [value_dim, n_tokens]
+    mutable ggml_tensor             * pm_ffn_z     = nullptr; // F32 [ctx_dim, n_tokens]
+    mutable ggml_tensor             * pm_ffn_z_out = nullptr; // F32 [ctx_dim, n_outputs] (last layer after inp_out_ids)
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1205,6 +1271,17 @@ struct llm_graph_context {
 
     // per-token scale [1, n_cols] of per-sequence adapter i for a matmul over n_cols tokens (all or outputs only)
     ggml_tensor * build_lora_seq_scale(size_t i, int64_t n_cols) const;
+    // per-token shared-basis core [r_r, r_l, n_cols] for per-sequence shared-basis adapter i on weight w
+    ggml_tensor * build_lora_seq_shared_core(size_t i, ggml_tensor * w, int64_t r_r, int64_t r_l, int64_t n_cols) const;
+
+    // Position-Memory graph builders (no-ops when pos_mem == nullptr)
+    ggml_tensor * build_pm_meta(int64_t n_cols) const;
+    void          build_pm_retrieve(ggml_tensor * cur, int il) const;
+    ggml_tensor * build_pm_layer(ggml_tensor * cur, int il, ggml_tensor ** kv_edit_out) const;
+    void          build_pm_kv_add(ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * kv_edit) const;
+    void          build_pm_crop_out(ggml_tensor * inp_out_ids) const;
+    ggml_tensor * build_pm_ffn_delta(ggml_tensor * x, int il, bool is_up) const;
+    ggml_tensor * build_pm_memory_token_read(ggml_tensor * cur) const;
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,

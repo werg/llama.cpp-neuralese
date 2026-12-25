@@ -1173,6 +1173,13 @@ static void common_init_sampler_from_model(
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
 }
 
+struct llama_position_memory_deleter {
+    void operator()(llama_position_memory * pm) {
+        llama_position_memory_free(pm);
+    }
+};
+using llama_position_memory_ptr = std::unique_ptr<llama_position_memory, llama_position_memory_deleter>;
+
 struct common_init_result::impl {
     impl() = default;
     ~impl() = default;
@@ -1181,8 +1188,9 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
-    llama_model_ptr   model;
-    llama_context_ptr context;
+    llama_model_ptr           model;
+    llama_position_memory_ptr pos_mem;
+    llama_context_ptr         context;
 
     std::vector<llama_adapter_lora_ptr> lora;
 
@@ -1376,6 +1384,30 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
     }
 
+    // auto-enable per-sequence LoRA when a shared-basis adapter is loaded with --lora-init-without-apply
+    if (!params.lora_per_sequence && params.lora_init_without_apply) {
+        for (const auto & la : params.lora_adapters) {
+            if (llama_adapter_lora_is_shared_basis(la.ptr)) {
+                params.lora_per_sequence = true;
+                break;
+            }
+        }
+    }
+
+    // optional Position-Memory bundle (--position-memory-dir)
+    if (!params.position_memory_dir.empty()) {
+        pimpl->pos_mem.reset(llama_position_memory_init(
+                model,
+                params.position_memory_dir.c_str(),
+                params.position_memory_scope.empty() ? nullptr : params.position_memory_scope.c_str(),
+                params.position_memory_top_k,
+                params.position_memory_threshold));
+        if (!pimpl->pos_mem) {
+            COM_ERR("failed to load Position-Memory from '%s'\n", params.position_memory_dir.c_str());
+            return;
+        }
+    }
+
     // updates params.sampling
     // TODO: fix naming
     common_init_sampler_from_model(model, params.sampling);
@@ -1422,6 +1454,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    if (pimpl->pos_mem) {
+        llama_set_position_memory(lctx, pimpl->pos_mem.get());
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1450,6 +1486,37 @@ void common_init_result::reset_samplers() {
 
 std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
+}
+
+llama_position_memory * common_init_result::position_memory() {
+    return pimpl->pos_mem.get();
+}
+
+bool common_init_result::load_position_memory(
+        const std::string & path_dir_or_gguf,
+        const std::string & scope,
+        int32_t top_k_override,
+        float threshold_override) {
+    if (!pimpl->model || !pimpl->context) {
+        return false;
+    }
+    if (path_dir_or_gguf.empty()) {
+        llama_set_position_memory(pimpl->context.get(), nullptr);
+        pimpl->pos_mem.reset();
+        return true;
+    }
+    llama_position_memory_ptr next(llama_position_memory_init(
+            pimpl->model.get(),
+            path_dir_or_gguf.c_str(),
+            scope.empty() ? nullptr : scope.c_str(),
+            top_k_override,
+            threshold_override));
+    if (!next) {
+        return false;
+    }
+    llama_set_position_memory(pimpl->context.get(), next.get());
+    pimpl->pos_mem = std::move(next);
+    return true;
 }
 
 // only for warmup and probe decodes, fill zeros as dummy input

@@ -1521,6 +1521,81 @@ bool llama_context::set_adapter_lora_seq_scales(llama_seq_id seq_id, const float
     return true;
 }
 
+bool llama_context::set_adapter_shared_basis_seq_cores(
+        llama_seq_id seq_id,
+        llama_adapter_lora * basis,
+        llama_adapter_shared_basis_core * const * cores,
+        const float * scales,
+        size_t n_cores) {
+    if (!loras_seq || !basis || !basis->is_shared_basis) {
+        return false;
+    }
+    const bool registered = std::find(loras_seq->adapters.begin(), loras_seq->adapters.end(), basis) != loras_seq->adapters.end();
+    if (!registered) {
+        return false;
+    }
+    if (n_cores == 0 || cores == nullptr) {
+        auto ait = loras_seq->seq_cores.find(basis);
+        if (ait != loras_seq->seq_cores.end()) {
+            ait->second.erase(seq_id);
+        }
+        return true;
+    }
+
+    auto & dst_map = loras_seq->seq_cores[basis][seq_id];
+    dst_map.clear();
+    for (size_t k = 0; k < n_cores; ++k) {
+        const llama_adapter_shared_basis_core * core = cores[k];
+        if (!core) {
+            continue;
+        }
+        const float sc = scales ? scales[k] : 1.0f;
+        if (sc == 0.0f) {
+            continue;
+        }
+        for (const auto & [tname, vals] : core->cores) {
+            const auto * lw = basis->get_weight(tname);
+            if (!lw) {
+                continue;
+            }
+            const size_t expected = (size_t) (lw->r_l() * lw->r_r());
+            if (vals.size() != expected) {
+                continue;
+            }
+            auto & acc = dst_map[tname];
+            if (acc.empty()) {
+                acc.assign(expected, 0.0f);
+            }
+            for (size_t j = 0; j < expected; ++j) {
+                acc[j] += vals[j] * sc;
+            }
+        }
+    }
+    return true;
+}
+
+void llama_context::set_position_memory(llama_position_memory * pm) {
+    if (pos_mem != pm) {
+        pos_mem = pm;
+        sched_need_reserve = true;
+    }
+}
+
+void llama_context::position_memory_set_seq_enabled(llama_seq_id seq_id, bool enabled) {
+    pos_mem_state.set_enabled(seq_id, enabled);
+}
+
+void llama_context::position_memory_reset_seq(llama_seq_id seq_id) {
+    pos_mem_state.reset_seq(seq_id);
+}
+
+void llama_context::position_memory_get_seq_stats(llama_seq_id seq_id, llama_position_memory_seq_stats * out) const {
+    if (!out) {
+        return;
+    }
+    *out = pos_mem_state.get_stats(seq_id);
+}
+
 bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
@@ -2660,6 +2735,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
                 res += lora->get_n_nodes();
             }
         }
+        if (pos_mem) {
+            res += 64u + 16u * model.hparams.n_layer();
+        }
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -2942,6 +3020,8 @@ llm_graph_params llama_context::graph_params(
         /*.production  =*/ ubatch_has_producing(ubatch) ? &production : nullptr,
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
+        /*.pos_mem     =*/ pos_mem,
+        /*.pos_mem_state =*/ pos_mem ? &pos_mem_state : nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4611,6 +4691,52 @@ int32_t llama_set_adapter_lora_seq_scales(
             const float * scales,
             size_t n_scales) {
     return ctx->set_adapter_lora_seq_scales(seq_id, scales, n_scales) ? 0 : -1;
+}
+
+int32_t llama_set_adapter_shared_basis_seq_cores(
+            llama_context * ctx,
+            llama_seq_id seq_id,
+            llama_adapter_lora * basis,
+            llama_adapter_shared_basis_core * const * cores,
+            const float * scales,
+            size_t n_cores) {
+    return ctx->set_adapter_shared_basis_seq_cores(seq_id, basis, cores, scales, n_cores) ? 0 : -1;
+}
+
+void llama_set_position_memory(
+            llama_context * ctx,
+            llama_position_memory * pm) {
+    if (ctx) {
+        ctx->set_position_memory(pm);
+    }
+}
+
+void llama_position_memory_set_seq_enabled(
+            llama_context * ctx,
+            llama_seq_id seq_id,
+            bool enabled) {
+    if (ctx) {
+        ctx->position_memory_set_seq_enabled(seq_id, enabled);
+    }
+}
+
+void llama_position_memory_reset_seq(
+            llama_context * ctx,
+            llama_seq_id seq_id) {
+    if (ctx) {
+        ctx->position_memory_reset_seq(seq_id);
+    }
+}
+
+void llama_position_memory_get_seq_stats(
+            const llama_context * ctx,
+            llama_seq_id seq_id,
+            llama_position_memory_seq_stats * out) {
+    if (ctx) {
+        ctx->position_memory_get_seq_stats(seq_id, out);
+    } else if (out) {
+        *out = { 0, 0, 0 };
+    }
 }
 
 llama_token llama_state_span_register(

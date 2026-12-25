@@ -3873,6 +3873,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--shared-basis"}, "FNAME",
+        "load a Shared-Basis LoRA GGUF (U, V basis matrices) for per-sequence dynamic core dispatch via "
+        "x_natlang_adapters/lora shared_basis_cores (implies --lora-per-sequence; can be repeated)",
+        [](common_params & params, const std::string & value) {
+            params.lora_adapters.push_back({ value, 0.0f, "", "", nullptr });
+            params.lora_per_sequence       = true;
+            params.lora_init_without_apply = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--position-memory-dir"}, "DIR",
+        "load a Position-Memory artifact bundle (directory with position-memory.gguf [+ optional kb.bin], or .gguf file) "
+        "providing per-position KB retrieval, residual/KV edits, FFN HyperLoRA, and optional FWEM memory-token reader",
+        [](common_params & params, const std::string & value) {
+            params.position_memory_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--position-memory-scope"}, "SCOPE",
+        "override scope label for --position-memory-dir",
+        [](common_params & params, const std::string & value) {
+            params.position_memory_scope = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--position-memory-top-k"}, "N",
+        "override top-k retrieval count for --position-memory-dir",
+        [](common_params & params, int value) {
+            params.position_memory_top_k = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--position-memory-threshold"}, "F",
+        "override cosine/verifier retrieval threshold for --position-memory-dir",
+        [](common_params & params, const std::string & value) {
+            params.position_memory_threshold = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--native-state"}, "FNAME",
         "load a natlang native state file (natlang's store format, e.g. a release's states/<id>.nzs; can be repeated); "
         "a chat content part {\"type\": \"native_state\", \"id\": ID} consumes it exactly, between its consume markers",

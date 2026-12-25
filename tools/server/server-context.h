@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -103,6 +104,15 @@ struct server_context {
 
     // GET /v1/neuralese/info JSON payload; include_rl_binding=false omits process/GGUF file hashing (e.g. wllama)
     json get_neuralese_info(bool include_rl_binding = true) const;
+
+    // Position-Memory live management (used by /health, /v1/neuralese/info, and wllama)
+    json get_position_memory_health() const;
+    bool load_position_memory(
+            const std::string & path_dir_or_gguf,
+            const std::string & scope = "",
+            int32_t top_k_override = 0,
+            float threshold_override = std::numeric_limits<float>::quiet_NaN());
+    bool set_position_memory_enabled(bool enabled);
 };
 
 
