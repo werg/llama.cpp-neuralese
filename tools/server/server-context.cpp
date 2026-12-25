@@ -5712,7 +5712,16 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    // A recurrent state cannot step back past its last token (beyond a bounded rollback): when the cached
+                    // tokens cannot be cut at p0 (a request whose prefix the cache shares only partly, without a
+                    // checkpoint to continue from), the slot's memory is cleared and the prompt is processed again.
+                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
+                        SLT_WRN(slot, "the cached state cannot be cut at position %d, re-processing the prompt\n", p0);
+                        slot.mem.seq_rm(slot.id, -1, -1);
+                        slot.prompt.tokens.keep_first(0);
+                        slot.prompt.checkpoints.clear();
+                        slot.stats.n_prompt_cached = 0;
+                    }
 
                     // the prefix later requests share (a score's "cache_messages"): checkpoint the memory once it is processed
                     if (slot.task->n_tokens_reuse > 0 && slot.prompt.n_tokens() == slot.task->n_tokens_reuse &&
