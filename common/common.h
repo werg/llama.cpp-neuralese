@@ -62,6 +62,8 @@ struct common_adapter_lora_info {
     std::string prompt_prefix;
 
     struct llama_adapter_lora * ptr;
+
+    bool is_visual_lora = false;
 };
 
 using llama_tokens = std::vector<llama_token>;

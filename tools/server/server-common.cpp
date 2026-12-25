@@ -770,6 +770,15 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+bool server_tokens::has_image() const {
+    for (const auto & kv : map_idx_to_media) {
+        if (kv.second && mtmd_input_chunk_get_type(kv.second.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;

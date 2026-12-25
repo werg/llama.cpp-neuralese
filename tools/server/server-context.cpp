@@ -1268,11 +1268,34 @@ public:
             native["role_marker_ids"] = json::array({ native_markers.produce_open, native_markers.produce_close,
                                                       reg.consume_open, reg.consume_close });
         }
+        const bool has_images = mctx != nullptr && mtmd_cap.vision;
+        bool has_visual_lora = false;
+        for (const auto & la : params_base.lora_adapters) {
+            if (la.is_visual_lora && la.ptr != nullptr) {
+                has_visual_lora = true;
+                break;
+            }
+        }
         json caps = json::array({ "chat", "guidance", "guidance.check", "score", "store", "store.native-state", "native.shared_basis_lora" });
+        if (has_images) {
+            caps.push_back("native.images");
+        }
+        if (has_visual_lora) {
+            caps.push_back("native.visual_lora");
+        }
         json info = json::object();
+        info["native.images"] = has_images;
         info["native"] = {
             { "shared_basis_lora", true },
+            { "images", has_images },
+            { "visual_lora", has_visual_lora },
         };
+        if (has_images || has_visual_lora) {
+            info["vision_bridge"] = {
+                { "mmproj_loaded", has_images },
+                { "visual_lora_loaded", has_visual_lora },
+            };
+        }
         const json pm_info = get_position_memory_health();
         if (!pm_info.is_null()) {
             info["position_memory"] = pm_info;
@@ -2319,6 +2342,12 @@ private:
         // whenever the effective adapters change either way
         {
             auto task_loras = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+            const bool task_has_image = task.tokens.has_image();
+            for (size_t i = 0; i < task_loras.size(); ++i) {
+                if (task_loras[i].is_visual_lora && task.params.lora.find((int) i) == task.params.lora.end()) {
+                    task_loras[i].scale = task_has_image ? 1.0f : 0.0f;
+                }
+            }
             if (!are_lora_equal(task_loras, slot.lora)) {
                 // if lora has changed, check to see if the cache should be cleared
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
@@ -5822,6 +5851,47 @@ private:
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
+
+                        // ensure slot LoRA / visual-LoRA / position-memory state is active before image-chunk decode
+                        if (params_base.lora_per_sequence) {
+                            std::vector<float> scales;
+                            scales.reserve(slot.lora.size());
+                            for (const auto & la : slot.lora) {
+                                scales.push_back(la.scale);
+                            }
+                            if (scales.size() == params_base.lora_adapters.size()) {
+                                llama_set_adapter_lora_seq_scales(ctx_tgt, slot.id, scales.data(), scales.size());
+                            } else {
+                                llama_set_adapter_lora_seq_scales(ctx_tgt, slot.id, nullptr, params_base.lora_adapters.size());
+                            }
+                            for (const auto & la : params_base.lora_adapters) {
+                                if (!llama_adapter_lora_is_shared_basis(la.ptr)) {
+                                    continue;
+                                }
+                                std::vector<llama_adapter_shared_basis_core *> core_ptrs;
+                                std::vector<float> core_scales;
+                                for (const auto & spec : slot.shared_basis_cores) {
+                                    llama_adapter_lora * target_basis = resolve_shared_basis_adapter(spec.adapter_id);
+                                    if (target_basis != la.ptr) {
+                                        continue;
+                                    }
+                                    if (auto * c = get_or_load_shared_basis_core(la.ptr, spec.path)) {
+                                        core_ptrs.push_back(c);
+                                        core_scales.push_back(spec.scale);
+                                    }
+                                }
+                                llama_set_adapter_shared_basis_seq_cores(
+                                        ctx_tgt, slot.id, la.ptr,
+                                        core_ptrs.empty() ? nullptr : core_ptrs.data(),
+                                        core_scales.empty() ? nullptr : core_scales.data(),
+                                        core_ptrs.size());
+                            }
+                        } else if (!slot.lora.empty()) {
+                            common_set_adapter_lora(ctx_tgt, slot.lora);
+                        }
+                        if (llama_init && llama_init->position_memory() != nullptr) {
+                            llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+                        }
 
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;

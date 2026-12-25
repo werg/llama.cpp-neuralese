@@ -2053,10 +2053,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // a token past the vocabulary must be a registered native state span token
+    // a token past the vocabulary must be a registered native state span token (skip embedding entries with LLAMA_TOKEN_NULL)
     for (const auto & t : batch_inp.tokens) {
+        if (t.id == LLAMA_TOKEN_NULL) {
+            continue;
+        }
         int32_t row = 0;
-        if (t.id >= vocab.n_tokens() && !state_spans.find(t.id, row)) {
+        if ((t.id < 0 || (uint32_t) t.id >= vocab.n_tokens()) && !state_spans.find(t.id, row)) {
             LLAMA_LOG_ERROR("%s: token %d is neither in the vocabulary nor a registered state span token\n", __func__, t.id);
             return -1;
         }

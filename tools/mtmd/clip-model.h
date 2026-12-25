@@ -243,9 +243,16 @@ struct clip_hparams {
     void set_warmup_n_tokens(int n_tokens) {
         int n_tok_per_side = static_cast<int>(std::sqrt(n_tokens));
         GGML_ASSERT(n_tok_per_side * n_tok_per_side == n_tokens && "n_tokens must be n*n");
-        // do not warmup with more tokens than the max allowed
-        if (custom_image_max_tokens > 0 && n_tokens > custom_image_max_tokens) {
-            n_tok_per_side = std::max(1, static_cast<int>(std::sqrt(custom_image_max_tokens)));
+        // do not warmup with more tokens than the max allowed (explicit or GGUF image_max_pixels)
+        int max_allowed = custom_image_max_tokens;
+        if (max_allowed <= 0 && image_max_pixels > 0 && patch_size > 0 && n_merge > 0) {
+            const int patch_area = patch_size * patch_size * n_merge * n_merge;
+            if (patch_area > 0) {
+                max_allowed = std::max(1, image_max_pixels / patch_area);
+            }
+        }
+        if (max_allowed > 0 && n_tokens > max_allowed) {
+            n_tok_per_side = std::max(1, static_cast<int>(std::sqrt(max_allowed)));
         }
         warmup_image_size = n_tok_per_side * patch_size * n_merge;
     }

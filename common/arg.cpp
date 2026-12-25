@@ -3883,6 +3883,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--visual-lora"}, "FNAME",
+        "load a visual-presence-gated LoRA GGUF (scale 0.0 for text-only prompts, automatically activated at "
+        "scale 1.0 for requests containing images; implies --lora-init-without-apply; can be repeated)",
+        [](common_params & params, const std::string & value) {
+            params.lora_adapters.push_back({ value, 0.0f, "", "", nullptr, true });
+            params.lora_init_without_apply = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--position-memory-dir"}, "DIR",
         "load a Position-Memory artifact bundle (directory with position-memory.gguf [+ optional kb.bin], or .gguf file) "
         "providing per-position KB retrieval, residual/KV edits, FFN HyperLoRA, and optional FWEM memory-token reader",
