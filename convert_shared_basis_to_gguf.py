@@ -171,12 +171,13 @@ def convert_shared_basis_cores(
     basis_path: str | Path | None = None,
 ) -> Path:
     """Export per-site shared-basis cores `{target}.C` safetensors into a GGUF core file."""
-    core_tensors, _ = _load_safetensors_numpy(Path(cores_path))
+    core_tensors, core_meta = _load_safetensors_numpy(Path(cores_path))
     layout = None
+    basis_meta: dict[str, str] = {}
     if basis_path is not None:
-        _, meta = _load_safetensors_numpy(Path(basis_path))
-        if meta.get("layout_json"):
-            layout = json.loads(meta["layout_json"])
+        _, basis_meta = _load_safetensors_numpy(Path(basis_path))
+        if basis_meta.get("layout_json"):
+            layout = json.loads(basis_meta["layout_json"])
 
     c_by_gguf: dict[str, np.ndarray] = {}
     if layout:
@@ -198,6 +199,9 @@ def convert_shared_basis_cores(
     writer = gguf.GGUFWriter(str(dest), arch=arch)
     writer.add_type(gguf.GGUFType.ADAPTER)
     writer.add_string(gguf.Keys.Adapter.TYPE, "shared_basis_cores")
+    content_sha = core_meta.get("basis_content_sha256") or basis_meta.get("basis_content_sha256")
+    if content_sha:
+        writer.add_string("adapter.shared_basis.content_sha256", str(content_sha))
     for gname in sorted(c_by_gguf):
         writer.add_tensor(f"{gname}.lora_c", c_by_gguf[gname])
     writer.write_header_to_file()

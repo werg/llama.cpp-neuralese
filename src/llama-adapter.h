@@ -83,6 +83,9 @@ struct llama_adapter_lora {
     float alpha = 0.0f;
     bool  is_shared_basis = false;
 
+    // full untruncated shared-basis content SHA-256 (if present in GGUF metadata)
+    std::string shared_basis_content_sha256;
+
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
 

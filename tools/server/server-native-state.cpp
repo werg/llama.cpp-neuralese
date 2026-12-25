@@ -438,7 +438,7 @@ bool native_state_reads_in_context(const native_state_block & block) {
     }
     const std::string kind = m.at("producer_kind").get<std::string>();
     if (kind == "span") {
-        return env_on("NATLANG_NEURALESE_SPAN_IN_CONTEXT");
+        return env_set("NATLANG_NEURALESE_SPAN_IN_CONTEXT");
     }
     if (kind == "capture") {
         // a reply captured in its own context (a compaction operator's reply, a compact_history note) splices as

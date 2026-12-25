@@ -879,6 +879,11 @@ void llama_position_memory::apply_memory_token_reads(
                        (e.total_reads       < mtr.max_total_reads);
         }
         if (!can_read) {
+            // Reset consecutive_reads on non-read decode step (text token emitted instead of memory read).
+            if (seq_state) {
+                std::lock_guard<std::mutex> lock(seq_state->mtx);
+                seq_state->seqs[seq_id].consecutive_reads = 0;
+            }
             continue;
         }
 
@@ -887,6 +892,11 @@ void llama_position_memory::apply_memory_token_reads(
         const bool trigger_tok = (mtr.memory_trigger_token_id >= 0 && token_id == mtr.memory_trigger_token_id);
         const bool triggered   = trigger_tok || (gate_score > mtr.tau);
         if (!triggered) {
+            // Reset consecutive_reads on non-read decode step (text token emitted instead of memory read).
+            if (seq_state) {
+                std::lock_guard<std::mutex> lock(seq_state->mtx);
+                seq_state->seqs[seq_id].consecutive_reads = 0;
+            }
             continue;
         }
 
@@ -894,7 +904,9 @@ void llama_position_memory::apply_memory_token_reads(
         l2_normalize_vec(q_raw.data(), q_norm.data(), key_dim, 1e-6f);
 
         bool hit = false;
-        lookup_single(q_norm.data(), h_row, retrieved.data(), &hit);
+        // Post-final_norm h_final lives in a different space than query_layer MatchVerifier;
+        // pass nullptr for hidden so lookup uses cosine-threshold matching (exact 4-engine parity).
+        lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit);
 
         soft_rms_bound_vec(retrieved.data(), v_bound.data(), value_dim);
         linear_f32(mtr.value_in_w.data(), nullptr, v_bound.data(), base.data(), hidden_dim, value_dim);

@@ -231,6 +231,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             throw std::runtime_error("expect adapter.type to be 'lora' or 'shared_basis', but got: " + adapter_type);
         }
         adapter.is_shared_basis = (adapter_type == "shared_basis");
+        adapter.shared_basis_content_sha256 = get_kv_str("adapter.shared_basis.content_sha256");
+        if (adapter.shared_basis_content_sha256.empty()) {
+            adapter.shared_basis_content_sha256 = get_kv_str("basis_content_sha256");
+        }
 
         adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
 
@@ -684,7 +688,8 @@ struct mini_json_reader {
         }
     }
 
-    std::unordered_map<std::string, st_tensor_entry> parse_header() {
+    std::unordered_map<std::string, st_tensor_entry> parse_header(
+            std::unordered_map<std::string, std::string> * out_metadata = nullptr) {
         std::unordered_map<std::string, st_tensor_entry> out;
         expect('{');
         if (peek() == '}') {
@@ -695,7 +700,25 @@ struct mini_json_reader {
             std::string key = parse_string();
             expect(':');
             if (key == "__metadata__") {
-                skip_value();
+                if (out_metadata && peek() == '{') {
+                    expect('{');
+                    if (peek() != '}') {
+                        for (;;) {
+                            std::string mk = parse_string();
+                            expect(':');
+                            if (peek() == '"') {
+                                (*out_metadata)[mk] = parse_string();
+                            } else {
+                                skip_value();
+                            }
+                            if (peek() == ',') { expect(','); continue; }
+                            break;
+                        }
+                    }
+                    expect('}');
+                } else {
+                    skip_value();
+                }
             } else {
                 st_tensor_entry entry;
                 expect('{');
@@ -909,7 +932,26 @@ static void load_shared_basis_core_safetensors(
         throw std::runtime_error("shared-basis core safetensors invalid header length");
     }
     mini_json_reader jr { reinterpret_cast<const char *>(bytes + 8), (size_t) hlen, 0 };
-    auto entries = jr.parse_header();
+    std::unordered_map<std::string, std::string> st_meta;
+    auto entries = jr.parse_header(&st_meta);
+    {
+        std::string core_sha;
+        auto it_sha = st_meta.find("basis_content_sha256");
+        if (it_sha != st_meta.end()) {
+            core_sha = it_sha->second;
+        } else {
+            auto it_alt = st_meta.find("adapter.shared_basis.content_sha256");
+            if (it_alt != st_meta.end()) {
+                core_sha = it_alt->second;
+            }
+        }
+        if (!core_sha.empty() && !basis->shared_basis_content_sha256.empty() &&
+                core_sha != basis->shared_basis_content_sha256) {
+            throw std::runtime_error(
+                    "shared-basis core basis_content_sha256 mismatch: core='" + core_sha +
+                    "' != loaded basis='" + basis->shared_basis_content_sha256 + "'");
+        }
+    }
     const uint8_t * data_base = bytes + 8 + hlen;
     const size_t    data_len  = nbytes - 8 - (size_t) hlen;
 
@@ -961,6 +1003,24 @@ static void load_shared_basis_core_gguf(
     }
     ggml_context_ptr ctx { ctx_init };
     llama_file gfile(file);
+
+    {
+        const gguf_context * g = ctx_gguf.get();
+        auto get_core_kv_str = [&](const char * k) -> std::string {
+            const int id = gguf_find_key(g, k);
+            return id < 0 ? "" : std::string(gguf_get_val_str(g, id));
+        };
+        std::string core_sha = get_core_kv_str("adapter.shared_basis.content_sha256");
+        if (core_sha.empty()) {
+            core_sha = get_core_kv_str("basis_content_sha256");
+        }
+        if (!core_sha.empty() && !basis->shared_basis_content_sha256.empty() &&
+                core_sha != basis->shared_basis_content_sha256) {
+            throw std::runtime_error(
+                    "shared-basis core GGUF basis_content_sha256 mismatch: core='" + core_sha +
+                    "' != loaded basis='" + basis->shared_basis_content_sha256 + "'");
+        }
+    }
 
     std::vector<uint8_t> raw;
     for (ggml_tensor * cur = ggml_get_first_tensor(ctx.get()); cur; cur = ggml_get_next_tensor(ctx.get(), cur)) {
