@@ -317,6 +317,35 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             ctx.params.position_memory = val.get<bool>();
         }));
 
+    add((new field_json("x_natlang_position_memory_scope"))
+        ->set_desc("Optional per-request Position-Memory scope filter (string or array of strings; null = server default)")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto & val = data.at("x_natlang_position_memory_scope");
+            if (val.is_null()) {
+                return;
+            }
+            if (val.is_string()) {
+                ctx.params.position_memory_scope = val.get<std::string>();
+                return;
+            }
+            if (val.is_array()) {
+                std::string joined;
+                for (const auto & item : val) {
+                    if (!item.is_string()) {
+                        throw std::invalid_argument("x_natlang_position_memory_scope array entries must be strings");
+                    }
+                    const std::string s = item.get<std::string>();
+                    if (!s.empty()) {
+                        if (!joined.empty()) joined.push_back(',');
+                        joined += s;
+                    }
+                }
+                ctx.params.position_memory_scope = joined;
+                return;
+            }
+            throw std::invalid_argument("x_natlang_position_memory_scope must be a string or array of strings");
+        }));
+
     // sequence breakers for DRY
     // Currently, this is not compatible with TextGen WebUI, Koboldcpp and SillyTavern format
     // Ref: https://github.com/oobabooga/text-generation-webui/blob/d1af7a41ade7bd3c3a463bfa640725edb818ebaf/extensions/openai/typing.py#L39

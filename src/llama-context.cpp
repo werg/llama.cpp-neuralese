@@ -1586,6 +1586,10 @@ void llama_context::position_memory_set_seq_enabled(llama_seq_id seq_id, bool en
     pos_mem_state.set_enabled(seq_id, enabled);
 }
 
+void llama_context::position_memory_set_seq_scope(llama_seq_id seq_id, const char * scope) {
+    pos_mem_state.set_scope(seq_id, scope ? std::string(scope) : std::string());
+}
+
 void llama_context::position_memory_reset_seq(llama_seq_id seq_id) {
     pos_mem_state.reset_seq(seq_id);
 }
@@ -4721,6 +4725,15 @@ void llama_position_memory_set_seq_enabled(
             bool enabled) {
     if (ctx) {
         ctx->position_memory_set_seq_enabled(seq_id, enabled);
+    }
+}
+
+void llama_position_memory_set_seq_scope(
+            llama_context * ctx,
+            llama_seq_id seq_id,
+            const char * scope) {
+    if (ctx) {
+        ctx->position_memory_set_seq_scope(seq_id, scope);
     }
 }
 

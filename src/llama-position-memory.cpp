@@ -215,6 +215,52 @@ bool read_gguf_tensor_f32(
     return true;
 }
 
+bool read_gguf_tensor_i32(
+        const gguf_context * ctx_gguf,
+        llama_file & file,
+        const ggml_tensor * t,
+        std::vector<int32_t> & dst) {
+    const int tid = gguf_find_tensor(ctx_gguf, t->name);
+    if (tid < 0) {
+        return false;
+    }
+    const size_t offs   = gguf_get_data_offset(ctx_gguf) + gguf_get_tensor_offset(ctx_gguf, tid);
+    const size_t nbytes = ggml_nbytes(t);
+    const int64_t nelem = ggml_nelements(t);
+    if (offs + nbytes > file.size()) {
+        throw std::runtime_error(format("Position-Memory tensor '%s' exceeds file bounds", t->name));
+    }
+    std::vector<uint8_t> raw(nbytes);
+    file.seek(offs, SEEK_SET);
+    file.read_raw(raw.data(), nbytes);
+
+    dst.resize((size_t) nelem);
+    if (t->type == GGML_TYPE_I32) {
+        std::memcpy(dst.data(), raw.data(), nbytes);
+        return true;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        const float * fptr = reinterpret_cast<const float *>(raw.data());
+        for (int64_t i = 0; i < nelem; ++i) {
+            dst[(size_t) i] = (int32_t) std::llround((double) fptr[i]);
+        }
+        return true;
+    }
+    throw std::runtime_error(format("Position-Memory i32 tensor '%s' has unsupported type %s", t->name, ggml_type_name(t->type)));
+}
+
+inline std::string trim_scope_token(const std::string & s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+        ++b;
+    }
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+        --e;
+    }
+    return s.substr(b, e - b);
+}
+
 bool load_external_kb_bin(
         const std::string & path,
         llama_position_memory & pm) {
@@ -289,11 +335,54 @@ float llama_pm_ffn_hyperlora::gate_scale() const {
     return cnt > 0 ? (float) (acc / (double) cnt) : 0.0f;
 }
 
+bool llama_position_memory::resolve_scope_mask(
+        const std::string & req_scope,
+        std::vector<uint8_t> & allowed) const {
+    const std::string trimmed = trim_scope_token(req_scope);
+    if (trimmed.empty() || trimmed == "*" || trimmed == "all") {
+        allowed.clear();
+        return false;
+    }
+    if (scope_table.empty()) {
+        allowed.clear();
+        return false;
+    }
+    allowed.assign(scope_table.size(), 0);
+    size_t pos = 0;
+    bool saw_any = false;
+    while (pos <= trimmed.size()) {
+        const size_t comma = trimmed.find(',', pos);
+        const std::string tok = trim_scope_token(
+                comma == std::string::npos ? trimmed.substr(pos) : trimmed.substr(pos, comma - pos));
+        if (!tok.empty()) {
+            if (tok == "*" || tok == "all") {
+                allowed.clear();
+                return false;
+            }
+            saw_any = true;
+            auto it = scope_to_id.find(tok);
+            if (it != scope_to_id.end() && it->second >= 0 && (size_t) it->second < allowed.size()) {
+                allowed[(size_t) it->second] = 1;
+            }
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    if (!saw_any) {
+        allowed.clear();
+        return false;
+    }
+    return true;
+}
+
 void llama_position_memory::lookup_single(
         const float * q_norm,
         const float * hidden,
         float       * out_value,
-        bool        * out_hit) const {
+        bool        * out_hit,
+        const std::vector<uint8_t> * allowed_scopes) const {
     std::fill(out_value, out_value + value_dim, 0.0f);
     if (out_hit) {
         *out_hit = false;
@@ -302,16 +391,22 @@ void llama_position_memory::lookup_single(
         return;
     }
 
-    const int32_t k_eff = (int32_t) std::min<int64_t>(top_k, kb_records);
+    const int32_t k_cap = (int32_t) std::min<int64_t>(top_k, kb_records);
     std::vector<std::pair<float, int64_t>> top;
-    top.reserve((size_t) k_eff + 1);
+    top.reserve((size_t) k_cap + 1);
 
     for (int64_t r = 0; r < kb_records; ++r) {
+        if (allowed_scopes != nullptr) {
+            const int32_t sid = (r < (int64_t) bank_scope_ids.size()) ? bank_scope_ids[(size_t) r] : 0;
+            if (sid < 0 || (size_t) sid >= allowed_scopes->size() || !(*allowed_scopes)[(size_t) sid]) {
+                continue;
+            }
+        }
         const float * krow = bank_keys.data() + (size_t) r * (size_t) key_dim;
         float s = dot_f32(q_norm, krow, key_dim);
         s = std::max(-1.0f, std::min(1.0f, s));
 
-        if ((int32_t) top.size() < k_eff) {
+        if ((int32_t) top.size() < k_cap) {
             top.emplace_back(s, r);
             // keep sorted descending
             for (size_t j = top.size() - 1; j > 0 && top[j].first > top[j - 1].first; --j) {
@@ -324,6 +419,11 @@ void llama_position_memory::lookup_single(
             }
         }
     }
+
+    if (top.empty()) {
+        return;
+    }
+    const int32_t k_eff = (int32_t) top.size();
 
     const bool use_verifier = verifier.enabled && verifier.trained && hidden != nullptr && threshold >= 0.0f;
     if (use_verifier) {
@@ -533,7 +633,11 @@ void llama_position_memory::retrieve_tokens(
         l2_normalize_vec(q_raw.data(), q_norm.data(), key_dim, 1e-6f);
 
         bool hit = false;
-        lookup_single(q_norm.data(), h_row, dst, &hit);
+        const std::string seq_scope = seq_state ? seq_state->get_scope(seq_id) : std::string();
+        const std::string & eff_scope = seq_scope.empty() ? scope : seq_scope;
+        std::vector<uint8_t> allowed_scopes;
+        const bool has_scope_filter = resolve_scope_mask(eff_scope, allowed_scopes);
+        lookup_single(q_norm.data(), h_row, dst, &hit, has_scope_filter ? &allowed_scopes : nullptr);
         local_tokens += 1;
         if (hit) {
             local_hits += 1;
@@ -904,9 +1008,21 @@ void llama_position_memory::apply_memory_token_reads(
         l2_normalize_vec(q_raw.data(), q_norm.data(), key_dim, 1e-6f);
 
         bool hit = false;
+        const std::string seq_scope = seq_state ? seq_state->get_scope(seq_id) : std::string();
+        const std::string & eff_scope = seq_scope.empty() ? scope : seq_scope;
+        std::vector<uint8_t> allowed_scopes;
+        const bool has_scope_filter = resolve_scope_mask(eff_scope, allowed_scopes);
         // Post-final_norm h_final lives in a different space than query_layer MatchVerifier;
         // pass nullptr for hidden so lookup uses cosine-threshold matching (exact 4-engine parity).
-        lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit);
+        lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit, has_scope_filter ? &allowed_scopes : nullptr);
+        if (!hit) {
+            // Only burn consecutive_reads / total_reads when hit_mask is True; reset consecutive_reads on miss.
+            if (seq_state) {
+                std::lock_guard<std::mutex> lock(seq_state->mtx);
+                seq_state->seqs[seq_id].consecutive_reads = 0;
+            }
+            continue;
+        }
 
         soft_rms_bound_vec(retrieved.data(), v_bound.data(), value_dim);
         linear_f32(mtr.value_in_w.data(), nullptr, v_bound.data(), base.data(), hidden_dim, value_dim);
@@ -1133,6 +1249,25 @@ static void llama_position_memory_load_impl(
     pm.sliding          = get_bool("posmem.sliding", false);
     pm.pre_address_norm = get_bool("posmem.pre_address_norm", false);
     pm.scope            = (scope_override && scope_override[0]) ? std::string(scope_override) : get_str("posmem.scope", "default");
+    pm.scope_table.clear();
+    pm.scope_to_id.clear();
+    {
+        const int kid = gguf_find_key(g, "posmem.scope_table");
+        if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_ARRAY && gguf_get_arr_type(g, kid) == GGUF_TYPE_STRING) {
+            const size_t n = gguf_get_arr_n(g, kid);
+            pm.scope_table.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                std::string sc = gguf_get_arr_str(g, kid, i);
+                pm.scope_to_id[sc] = (int32_t) pm.scope_table.size();
+                pm.scope_table.push_back(std::move(sc));
+            }
+        }
+    }
+    if (pm.scope_table.empty()) {
+        const std::string fallback_sc = get_str("posmem.scope", pm.scope.empty() ? "default" : pm.scope);
+        pm.scope_table.push_back(fallback_sc);
+        pm.scope_to_id[fallback_sc] = 0;
+    }
     pm.decoder_identity = get_str("posmem.decoder_identity", "");
     pm.cache_identity   = get_str("posmem.cache_identity", "");
     pm.embed_rms_target = get_f32("posmem.embed_rms_target", -1.0f);
@@ -1262,6 +1397,18 @@ static void llama_position_memory_load_impl(
         if (!load_external_kb_bin(kb_bin_path.string(), pm)) {
             fclose(fp);
             throw std::runtime_error("Position-Memory GGUF has no embedded kb.keys/kb.values and no kb.bin found at " + kb_bin_path.string());
+        }
+    }
+
+    // Optional multi-scope per-record scope IDs tensor (legacy single-scope GGUFs default all records to scope 0).
+    pm.bank_scope_ids.clear();
+    {
+        auto it_sc = tensors.find("kb.scope_ids");
+        if (it_sc != tensors.end()) {
+            read_gguf_tensor_i32(g, gfile, it_sc->second, pm.bank_scope_ids);
+        }
+        if ((int64_t) pm.bank_scope_ids.size() != pm.kb_records) {
+            pm.bank_scope_ids.assign((size_t) pm.kb_records, 0);
         }
     }
 

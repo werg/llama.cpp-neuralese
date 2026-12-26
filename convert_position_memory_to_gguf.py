@@ -121,9 +121,17 @@ def export_position_memory_to_gguf(
         scopes = kb.scopes()
         if not scopes:
             raise ValueError(f"KB {kb_path} has zero scopes")
-        chosen_scope = scope or scopes[0]
-        if chosen_scope not in scopes:
-            raise ValueError(f"Scope {chosen_scope!r} not in {scopes}")
+        raw_scope = (scope or "").strip() if isinstance(scope, str) else ""
+        if not raw_scope or raw_scope in ("*", "all"):
+            selected_scopes = list(scopes)
+            chosen_scope = scopes[0] if len(scopes) == 1 else "*"
+        else:
+            parts = [p.strip() for p in raw_scope.split(",") if p.strip()]
+            missing = [p for p in parts if p not in scopes]
+            if missing:
+                raise ValueError(f"Scope {missing!r} not in {scopes}")
+            selected_scopes = list(dict.fromkeys(parts))
+            chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
 
         eff_top_k = int(saved["top_k"]) if top_k is None else int(top_k)
         if threshold is not None:
@@ -132,7 +140,10 @@ def export_position_memory_to_gguf(
             meta_thr = None
             try:
                 from hindsight_kb.recipe.position_memory import read_calibrated_threshold
-                meta_thr, _ = read_calibrated_threshold(kb, scope=chosen_scope)
+                for cand_sc in (chosen_scope, *selected_scopes):
+                    meta_thr, _ = read_calibrated_threshold(kb, scope=cand_sc)
+                    if meta_thr is not None:
+                        break
             except Exception:
                 meta_thr = None
             eff_threshold = float(meta_thr) if meta_thr is not None else float(saved["threshold"])
@@ -140,19 +151,23 @@ def export_position_memory_to_gguf(
         keys_list: list[torch.Tensor] = []
         vals_list: list[torch.Tensor] = []
         use_list: list[float] = []
+        scope_ids_list: list[int] = []
+        scope_table = list(selected_scopes)
         has_usefulness = False
         with kb.read_snapshot():
             db_id, db_gen = kb.database_id, kb.generation
-            for records in kb.iter_records(scope=chosen_scope):
-                for r in records:
-                    keys_list.append(r.key.detach().float())
-                    vals_list.append(r.value.detach().float())
-                    raw_u = r.metadata.get("slot_usefulness") if r.metadata else None
-                    if raw_u is not None:
-                        has_usefulness = True
-                        use_list.append(float(raw_u))
-                    else:
-                        use_list.append(1.0)
+            for sc_idx, sc_name in enumerate(scope_table):
+                for records in kb.iter_records(scope=sc_name):
+                    for r in records:
+                        keys_list.append(r.key.detach().float())
+                        vals_list.append(r.value.detach().float())
+                        scope_ids_list.append(sc_idx)
+                        raw_u = r.metadata.get("slot_usefulness") if r.metadata else None
+                        if raw_u is not None:
+                            has_usefulness = True
+                            use_list.append(float(raw_u))
+                        else:
+                            use_list.append(1.0)
     finally:
         kb.close()
 
@@ -160,10 +175,12 @@ def export_position_memory_to_gguf(
         keys_np = F.normalize(torch.stack(keys_list, dim=0), dim=-1).numpy().astype(np.float32)
         vals_np = torch.stack(vals_list, dim=0).numpy().astype(np.float32)
         use_np = np.asarray(use_list, dtype=np.float32) if has_usefulness else None
+        scope_ids_np = np.asarray(scope_ids_list, dtype=np.int32)
     else:
         keys_np = np.zeros((0, key_dim), dtype=np.float32)
         vals_np = np.zeros((0, value_dim), dtype=np.float32)
         use_np = None
+        scope_ids_np = np.zeros((0,), dtype=np.int32)
 
     # Optional FWEM UncertaintyGatedMemoryTokenReader
     mtr_payload = saved.get("memory_token_reader")
@@ -208,6 +225,7 @@ def export_position_memory_to_gguf(
         "database_id": db_id,
         "generation": db_gen,
         "scope": chosen_scope,
+        "loaded_scopes": scope_table,
         "top_k": eff_top_k,
         "threshold": eff_threshold,
         "ffn_lora_rank": ffn_rank,
@@ -229,6 +247,8 @@ def export_position_memory_to_gguf(
     writer.add_bool("posmem.sliding", bool(saved.get("sliding", False)))
     writer.add_bool("posmem.pre_address_norm", bool(saved.get("pre_address_norm", False)))
     writer.add_string("posmem.scope", chosen_scope)
+    if scope_table:
+        writer.add_array("posmem.scope_table", scope_table)
     writer.add_string("posmem.decoder_identity", str(saved.get("decoder_identity") or ""))
     writer.add_string("posmem.cache_identity", cache_identity)
     writer.add_string("posmem.database_id", str(db_id or ""))
@@ -266,6 +286,8 @@ def export_position_memory_to_gguf(
         writer.add_tensor("kb.values", vals_np)
         if use_np is not None:
             writer.add_tensor("kb.usefulness", use_np)
+    if scope_ids_np.size > 0 and len(scope_table) > 0:
+        writer.add_tensor("kb.scope_ids", scope_ids_np)
 
     # Write PositionReader tensors (all FP32)
     skip_buffers = {"verifier_trained", "verifier_coarse_threshold"}

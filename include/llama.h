@@ -863,6 +863,12 @@ extern "C" {
             llama_seq_id seq_id,
             bool enabled);
 
+    // Per-sequence scope filter override (NULL / "" / "*" / "all" = all loaded scopes; comma-separated for multiple).
+    LLAMA_API void llama_position_memory_set_seq_scope(
+            struct llama_context * ctx,
+            llama_seq_id seq_id,
+            const char * scope);
+
     // Reset per-sequence hit counters and FWEM memory-token read session state (call at start of a new request).
     LLAMA_API void llama_position_memory_reset_seq(
             struct llama_context * ctx,

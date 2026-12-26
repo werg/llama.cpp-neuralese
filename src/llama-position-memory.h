@@ -14,13 +14,14 @@ struct llama_model;
 
 // Per-sequence mutable state for Position-Memory (lives on llama_context)
 struct llama_position_memory_seq_entry {
-    bool    enabled            = true;
-    int64_t hits               = 0;
-    int64_t tokens             = 0;
-    int64_t memory_token_reads = 0;
+    bool        enabled            = true;
+    std::string scope;             // empty / "*" / "all" = server default / all loaded scopes; comma-separated for multi-scope
+    int64_t     hits               = 0;
+    int64_t     tokens             = 0;
+    int64_t     memory_token_reads = 0;
     // FWEM UncertaintyGatedMemoryTokenReader session caps
-    int32_t consecutive_reads  = 0;
-    int32_t total_reads        = 0;
+    int32_t     consecutive_reads  = 0;
+    int32_t     total_reads        = 0;
 };
 
 struct llama_position_memory_seq_state {
@@ -36,6 +37,17 @@ struct llama_position_memory_seq_state {
     void set_enabled(llama_seq_id seq_id, bool enabled) {
         std::lock_guard<std::mutex> lock(mtx);
         seqs[seq_id].enabled = enabled;
+    }
+
+    std::string get_scope(llama_seq_id seq_id) const {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = seqs.find(seq_id);
+        return it == seqs.end() ? std::string() : it->second.scope;
+    }
+
+    void set_scope(llama_seq_id seq_id, const std::string & scope) {
+        std::lock_guard<std::mutex> lock(mtx);
+        seqs[seq_id].scope = scope;
     }
 
     void reset_seq(llama_seq_id seq_id) {
@@ -185,6 +197,14 @@ struct llama_position_memory {
     std::vector<float> bank_values;     // [kb_records, value_dim]
     std::vector<float> bank_usefulness; // [kb_records]
 
+    // Multi-scope bank metadata (empty bank_scope_ids for legacy single-scope GGUFs)
+    std::vector<std::string>                 scope_table;    // scope_id -> scope name
+    std::unordered_map<std::string, int32_t> scope_to_id;
+    std::vector<int32_t>                     bank_scope_ids; // [kb_records]
+
+    // Resolve a scope filter string ("" / "*" / "all" = unfiltered -> returns false; otherwise fills allowed[scope_id] and returns true).
+    bool resolve_scope_mask(const std::string & req_scope, std::vector<uint8_t> & allowed) const;
+
     // Reader weights
     std::vector<float> query_hidden_mean; // [hidden_dim] (empty if unused)
     std::vector<float> address_w;         // [key_dim, hidden_dim]
@@ -219,7 +239,8 @@ struct llama_position_memory {
             const float * q_norm,
             const float * hidden,
             float       * out_value,
-            bool        * out_hit) const;
+            bool        * out_hit,
+            const std::vector<uint8_t> * allowed_scopes = nullptr) const;
 
     void retrieve_tokens(
             const float * hidden,       // [n_tokens, hidden_dim]

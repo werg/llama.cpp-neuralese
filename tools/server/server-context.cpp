@@ -428,6 +428,7 @@ struct server_slot {
     // natlang Shared-Basis LoRA per-slot dynamic core binding and Position-Memory toggle
     std::vector<task_shared_basis_core> shared_basis_cores;
     bool pos_mem_enabled = true;
+    std::string pos_mem_scope;
 
     // sampling
     json json_schema;
@@ -2390,20 +2391,25 @@ private:
             }
         }
 
-        // process per-request Position-Memory enable/disable toggle (x_natlang_position_memory)
+        // process per-request Position-Memory enable/disable & scope filter (x_natlang_position_memory / x_natlang_position_memory_scope)
         {
             const bool req_pm_enabled = task.params.position_memory.value_or(true);
+            const std::string req_pm_scope = task.params.position_memory_scope.value_or("");
             if (llama_init && llama_init->position_memory() != nullptr) {
-                if (req_pm_enabled != slot.pos_mem_enabled) {
-                    SLT_TRC(slot, "clearing cache for x_natlang_position_memory change (%d -> %d)\n",
-                            (int) slot.pos_mem_enabled, (int) req_pm_enabled);
+                if (req_pm_enabled != slot.pos_mem_enabled || req_pm_scope != slot.pos_mem_scope) {
+                    SLT_TRC(slot, "clearing cache for x_natlang_position_memory change (enabled %d->%d, scope '%s'->'%s')\n",
+                            (int) slot.pos_mem_enabled, (int) req_pm_enabled,
+                            slot.pos_mem_scope.c_str(), req_pm_scope.c_str());
                     slot.prompt_clear();
                 }
                 slot.pos_mem_enabled = req_pm_enabled;
+                slot.pos_mem_scope   = req_pm_scope;
                 llama_position_memory_reset_seq(ctx_tgt, slot.id);
                 llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+                llama_position_memory_set_seq_scope(ctx_tgt, slot.id, slot.pos_mem_scope.c_str());
             } else {
                 slot.pos_mem_enabled = req_pm_enabled;
+                slot.pos_mem_scope   = req_pm_scope;
             }
         }
 
@@ -3513,6 +3519,7 @@ private:
             llama_position_memory_get_seq_stats(ctx_tgt, slot.id, &seq_st);
             res->position_memory = {
                 { "position_memory_active", slot.pos_mem_enabled && pm_info.enabled },
+                { "position_memory_scope",  slot.pos_mem_scope.empty() ? std::string(pm_info.scope) : slot.pos_mem_scope },
                 { "position_memory_hits",   seq_st.hits },
                 { "position_memory_tokens", seq_st.tokens },
                 { "memory_token_reads",     seq_st.memory_token_reads },
@@ -4913,6 +4920,7 @@ private:
             if (llama_init && llama_init->position_memory() != nullptr) {
                 for (auto & slot : slots) {
                     llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+                    llama_position_memory_set_seq_scope(ctx_tgt, slot.id, slot.pos_mem_scope.c_str());
                 }
             }
 
@@ -5891,6 +5899,7 @@ private:
                         }
                         if (llama_init && llama_init->position_memory() != nullptr) {
                             llama_position_memory_set_seq_enabled(ctx_tgt, slot.id, slot.pos_mem_enabled);
+                            llama_position_memory_set_seq_scope(ctx_tgt, slot.id, slot.pos_mem_scope.c_str());
                         }
 
                         // encode on the worker thread, so we can still handle metrics tasks

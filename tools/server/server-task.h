@@ -122,6 +122,9 @@ struct task_params {
     // natlang Position-Memory per-request override (x_natlang_position_memory; nullopt = server default)
     std::optional<bool> position_memory;
 
+    // natlang Position-Memory per-request scope filter (x_natlang_position_memory_scope; nullopt = server default)
+    std::optional<std::string> position_memory_scope;
+
     // natlang guided generation (server-guidance.h), if the request asks for it
     std::optional<server_guide_settings> guidance;
 

@@ -141,6 +141,7 @@ struct llama_context {
 
     void set_position_memory(llama_position_memory * pm);
     void position_memory_set_seq_enabled(llama_seq_id seq_id, bool enabled);
+    void position_memory_set_seq_scope(llama_seq_id seq_id, const char * scope);
     void position_memory_reset_seq(llama_seq_id seq_id);
     void position_memory_get_seq_stats(llama_seq_id seq_id, llama_position_memory_seq_stats * out) const;
 
