@@ -1197,27 +1197,38 @@ public:
         llama_position_memory_get_info(pm, &info);
         const double hit_rate = info.total_tokens > 0 ? ((double) info.total_hits / (double) info.total_tokens) : 0.0;
         json out = {
-            { "position_memory_active",     info.active && info.enabled },
-            { "position_memory_dir",        std::string(info.directory) },
-            { "position_memory_hits",       info.total_hits },
-            { "position_memory_tokens",     info.total_tokens },
-            { "position_memory_queries",    info.total_queries },
-            { "position_memory_hit_rate",   hit_rate },
-            { "ffn_lora_active",            info.ffn_lora_active },
-            { "ffn_lora_rank",              info.ffn_lora_rank },
-            { "ffn_lora_gate_scale",        info.ffn_lora_gate_scale },
-            { "ffn_lora_norm",              info.ffn_lora_norm },
-            { "memory_token_reader_active", info.memory_token_reader_active },
-            { "memory_token_reads",         info.total_memory_token_reads },
-            { "embedding_rms",              info.embedding_rms >= 0.0f ? json(info.embedding_rms) : json(nullptr) },
-            { "embed_rms_target",           info.embed_rms_target >= 0.0f ? json(info.embed_rms_target) : json(nullptr) },
-            { "query_layer",                info.query_layer },
-            { "scope",                      std::string(info.scope) },
-            { "top_k",                      info.top_k },
-            { "threshold",                  info.threshold },
-            { "kb_records",                 info.kb_records },
-            { "decoder_identity",           info.decoder_identity[0] ? json(std::string(info.decoder_identity)) : json(nullptr) },
-            { "cache_identity",             std::string(info.cache_identity) },
+            { "position_memory_active",       info.active && info.enabled },
+            { "backend",                      info.lattice_memory_active ? "lattice" : "sqlite" },
+            { "lattice_memory_active",        info.lattice_memory_active },
+            { "lattice_num_queries",          info.lattice_num_queries },
+            { "position_memory_dir",          std::string(info.directory) },
+            { "position_memory_hits",         info.total_hits },
+            { "position_memory_tokens",       info.total_tokens },
+            { "position_memory_queries",      info.total_queries },
+            { "position_memory_hit_rate",     hit_rate },
+            { "ffn_lora_active",              info.ffn_lora_active },
+            { "ffn_lora_rank",                info.ffn_lora_rank },
+            { "ffn_lora_gate_scale",          info.ffn_lora_gate_scale },
+            { "ffn_lora_norm",                info.ffn_lora_norm },
+            { "kv_editor_active",             info.kv_editor_active },
+            { "kv_prefix_tokens",             info.kv_prefix_tokens },
+            { "kv_editor_gate_scale",         info.kv_editor_gate_scale },
+            { "kv_editor_delta_norm",         info.kv_editor_delta_norm },
+            { "kv_editor_prefix_norm",        info.kv_editor_prefix_norm },
+            { "control_projector_active",     info.control_projector_active },
+            { "control_projector_gate_scale", info.control_projector_gate_scale },
+            { "control_projector_norm",       info.control_projector_norm },
+            { "memory_token_reader_active",   info.memory_token_reader_active },
+            { "memory_token_reads",           info.total_memory_token_reads },
+            { "embedding_rms",                info.embedding_rms >= 0.0f ? json(info.embedding_rms) : json(nullptr) },
+            { "embed_rms_target",             info.embed_rms_target >= 0.0f ? json(info.embed_rms_target) : json(nullptr) },
+            { "query_layer",                  info.query_layer },
+            { "scope",                        std::string(info.scope) },
+            { "top_k",                        info.top_k },
+            { "threshold",                    info.threshold },
+            { "kb_records",                   info.kb_records },
+            { "decoder_identity",             info.decoder_identity[0] ? json(std::string(info.decoder_identity)) : json(nullptr) },
+            { "cache_identity",               std::string(info.cache_identity) },
         };
         return out;
     }
@@ -1301,8 +1312,17 @@ public:
         if (!pm_info.is_null()) {
             info["position_memory"] = pm_info;
             caps.push_back("native.position-memory");
+            if (pm_info.value("lattice_memory_active", false)) {
+                caps.push_back("native.position-memory.lattice");
+            }
             if (pm_info.value("ffn_lora_active", false)) {
                 caps.push_back("native.position-memory.ffn-hyperlora");
+            }
+            if (pm_info.value("kv_editor_active", false)) {
+                caps.push_back("native.position-memory.kv-editor");
+            }
+            if (pm_info.value("control_projector_active", false)) {
+                caps.push_back("native.position-memory.control-projector");
             }
             if (pm_info.value("memory_token_reader_active", false)) {
                 caps.push_back("native.position-memory.memory-token-reader");

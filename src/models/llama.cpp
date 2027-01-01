@@ -172,9 +172,20 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
                 cb(Qcur, "Qcur_normed", il);
                 cb(Kcur, "Kcur_normed", il);
             }
-            cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            if (pos_mem && pos_mem->kv_editor.has_prefix_layer(il)) {
+                cur = build_attn(inp_attn,
+                        NULL, NULL, NULL,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+                cur = build_pm_kv_prefix_add(cur, Qcur, il, kq_scale);
+                cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+                if (model.layers[il].wo_b) {
+                    cur = ggml_add(ctx0, cur, model.layers[il].wo_b);
+                }
+            } else {
+                cur = build_attn(inp_attn,
+                        model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
         }
         if (il == n_layer - 1 && inp_out_ids) {

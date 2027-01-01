@@ -189,9 +189,18 @@ llama_model_lfm2::graph<iswa>::graph(const llama_model & model, const llm_graph_
         k = ggml_rope_ext(ctx0, k, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale, ext_factor,
                           attn_factor, beta_fast, beta_slow);
 
-        cur = build_attn(inp_attn,
-                model.layers[il].wo, NULL, model.layers[il].wo_s,
-                q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
+        const float kq_scale_l = 1.0f / sqrtf(float(n_embd_head));
+        if (pos_mem && pos_mem->kv_editor.has_prefix_layer(il)) {
+            cur = build_attn(inp_attn,
+                    NULL, NULL, NULL,
+                    q, k, v, nullptr, nullptr, nullptr, kq_scale_l, il);
+            cur = build_pm_kv_prefix_add(cur, q, il, kq_scale_l);
+            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+        } else {
+            cur = build_attn(inp_attn,
+                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                    q, k, v, nullptr, nullptr, nullptr, kq_scale_l, il);
+        }
 
         cb(cur, "model.layers.{}.self_attn.out_proj", il);
 

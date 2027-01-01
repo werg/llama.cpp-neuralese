@@ -249,6 +249,158 @@ bool read_gguf_tensor_i32(
     throw std::runtime_error(format("Position-Memory i32 tensor '%s' has unsupported type %s", t->name, ggml_type_name(t->type)));
 }
 
+bool read_gguf_tensor_u8(
+        const gguf_context * ctx_gguf,
+        llama_file & file,
+        const ggml_tensor * t,
+        std::vector<uint8_t> & dst) {
+    const int tid = gguf_find_tensor(ctx_gguf, t->name);
+    if (tid < 0) {
+        return false;
+    }
+    const size_t offs   = gguf_get_data_offset(ctx_gguf) + gguf_get_tensor_offset(ctx_gguf, tid);
+    const size_t nbytes = ggml_nbytes(t);
+    if (offs + nbytes > file.size()) {
+        throw std::runtime_error(format("Position-Memory u8 tensor '%s' exceeds file bounds", t->name));
+    }
+    dst.resize(nbytes);
+    file.seek(offs, SEEK_SET);
+    file.read_raw(dst.data(), nbytes);
+    return true;
+}
+
+inline void layer_norm_affine_vec(
+        const float * src,
+        const float * w,
+        const float * b,
+        float * dst,
+        int32_t n,
+        float eps = 1e-5f) {
+    double sum = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        sum += (double) src[i];
+    }
+    const double mean = sum / (double) n;
+    double var = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        const double d = (double) src[i] - mean;
+        var += d * d;
+    }
+    const double inv = 1.0 / std::sqrt(var / (double) n + (double) eps);
+    for (int32_t i = 0; i < n; ++i) {
+        double v = ((double) src[i] - mean) * inv;
+        if (w) v *= (double) w[i];
+        if (b) v += (double) b[i];
+        dst[i] = (float) v;
+    }
+}
+
+inline void rms_norm_zero_safe_vec(const float * src, float * dst, int32_t n, float eps = 1e-6f) {
+    double sq = 0.0;
+    for (int32_t i = 0; i < n; ++i) {
+        sq += (double) src[i] * (double) src[i];
+    }
+    const float inv = (float) (1.0 / std::sqrt(sq / (double) n + (double) eps));
+    for (int32_t i = 0; i < n; ++i) {
+        dst[i] = src[i] * inv;
+    }
+}
+
+inline bool vec_has_nonzero(const std::vector<float> & v) {
+    for (float x : v) {
+        if (x != 0.0f) return true;
+    }
+    return false;
+}
+
+inline bool parse_scope_names(const std::string & req_scope, std::vector<std::string> & out_names) {
+    out_names.clear();
+    size_t pos = 0;
+    while (pos <= req_scope.size()) {
+        const size_t comma = req_scope.find(',', pos);
+        const std::string raw = comma == std::string::npos ? req_scope.substr(pos) : req_scope.substr(pos, comma - pos);
+        size_t b = 0;
+        while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+        size_t e = raw.size();
+        while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+        if (e > b) {
+            std::string tok = raw.substr(b, e - b);
+            if (tok == "*" || tok == "all") {
+                out_names.clear();
+                return false;
+            }
+            if (std::find(out_names.begin(), out_names.end(), tok) == out_names.end()) {
+                out_names.push_back(std::move(tok));
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return !out_names.empty();
+}
+
+// Exact match to PositionMemoryKVEditor / PositionMemoryControlProjector `_cross_attend_rich_slots` (single query)
+inline void cross_attend_rich_slots_single(
+        const float * q,          // [D]
+        const float * k_s,        // [K, D]
+        const float * v_s,        // [K, D]
+        const float * scores,     // [K]
+        const float * slot_prior, // [max_slots]
+        int32_t       max_slots,
+        float         score_scale,
+        int32_t       k_slots,
+        int32_t       ctx_dim,
+        float       * out_ctx) {  // [D]
+    std::fill(out_ctx, out_ctx + ctx_dim, 0.0f);
+    bool any_active = false;
+    float peak_conf = 0.0f;
+    for (int32_t k = 0; k < k_slots; ++k) {
+        if (scores[k] > 0.0f) {
+            any_active = true;
+            peak_conf = std::max(peak_conf, std::min(1.0f, scores[k]));
+        }
+    }
+    if (!any_active) {
+        return;
+    }
+    const float inv_sqrt_d = 1.0f / std::sqrt((float) ctx_dim);
+    std::vector<float> logits((size_t) k_slots, -1e9f);
+    float max_l = -1e30f;
+    for (int32_t k = 0; k < k_slots; ++k) {
+        if (scores[k] <= 0.0f) {
+            logits[(size_t) k] = -1e9f;
+            continue;
+        }
+        const float pr = (k < max_slots && slot_prior) ? slot_prior[(size_t) k] : 0.0f;
+        const float lg = dot_f32(q, k_s + (size_t) k * (size_t) ctx_dim, ctx_dim) * inv_sqrt_d + pr + score_scale * scores[k];
+        logits[(size_t) k] = lg;
+        max_l = std::max(max_l, lg);
+    }
+    std::vector<float> w((size_t) k_slots, 0.0f);
+    double w_exp_sum = 0.0;
+    for (int32_t k = 0; k < k_slots; ++k) {
+        const float e = std::exp(logits[(size_t) k] - max_l);
+        w[(size_t) k] = e;
+        w_exp_sum += (double) e;
+    }
+    double weighted_sum = 0.0;
+    for (int32_t k = 0; k < k_slots; ++k) {
+        const float sm = (float) ((double) w[(size_t) k] / std::max(w_exp_sum, 1e-12));
+        const float sc = std::max(0.0f, std::min(1.0f, scores[k]));
+        w[(size_t) k] = sm * sc;
+        weighted_sum += (double) w[(size_t) k];
+    }
+    const float denom = (float) std::max(weighted_sum, 1e-6);
+    for (int32_t k = 0; k < k_slots; ++k) {
+        const float ew = (w[(size_t) k] / denom) * peak_conf;
+        if (ew == 0.0f) continue;
+        const float * vk = v_s + (size_t) k * (size_t) ctx_dim;
+        for (int32_t d = 0; d < ctx_dim; ++d) {
+            out_ctx[d] += ew * vk[d];
+        }
+    }
+}
+
 inline std::string trim_scope_token(const std::string & s) {
     size_t b = 0;
     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
@@ -335,6 +487,678 @@ float llama_pm_ffn_hyperlora::gate_scale() const {
     return cnt > 0 ? (float) (acc / (double) cnt) : 0.0f;
 }
 
+float llama_pm_kv_editor::gate_scale() const {
+    if (!active || layers.empty()) {
+        return 0.0f;
+    }
+    double acc = 0.0;
+    size_t cnt = 0;
+    for (const auto & kv : layers) {
+        acc += std::abs((double) max_gate_scale * std::tanh((double) kv.second.kv_gate_k));
+        acc += std::abs((double) max_gate_scale * std::tanh((double) kv.second.kv_gate_v));
+        cnt += 2;
+        if (kv.second.has_prefix) {
+            acc += std::abs((double) max_gate_scale * std::tanh((double) kv.second.prefix_gate_k));
+            acc += std::abs((double) max_gate_scale * std::tanh((double) kv.second.prefix_gate_v));
+            cnt += 2;
+        }
+    }
+    return cnt > 0 ? (float) (acc / (double) cnt) : 0.0f;
+}
+
+float llama_pm_control_projector::gate_scale() const {
+    if (!active || layers.empty()) {
+        return 0.0f;
+    }
+    double acc = 0.0;
+    size_t cnt = 0;
+    for (const auto & kv : layers) {
+        acc += std::abs((double) max_gate_scale * std::tanh((double) kv.second.control_gate));
+        cnt += 1;
+    }
+    return cnt > 0 ? (float) (acc / (double) cnt) : 0.0f;
+}
+
+//
+// Shared Graded Lattice Memory v4.6 core C++17 implementation
+//
+
+void llama_pm_lattice_level_data::build_index() {
+    direct_pos.clear();
+    if (table_size > 0 && table_size <= 262144) {
+        direct_pos.assign((size_t) table_size, -1);
+        for (size_t i = 0; i < indices.size(); ++i) {
+            const int64_t idx = indices[i];
+            if (idx >= 0 && idx < table_size) {
+                direct_pos[(size_t) idx] = (int32_t) i;
+            }
+        }
+    }
+}
+
+bool llama_pm_lattice_level_data::lookup_row(int64_t slot_idx, float & out_mass, float * out_val_sum) const {
+    int64_t pos = -1;
+    if (!direct_pos.empty()) {
+        if (slot_idx < 0 || slot_idx >= (int64_t) direct_pos.size()) {
+            out_mass = 0.0f;
+            return false;
+        }
+        pos = (int64_t) direct_pos[(size_t) slot_idx];
+    } else {
+        auto it = std::lower_bound(indices.begin(), indices.end(), slot_idx);
+        if (it != indices.end() && *it == slot_idx) {
+            pos = (int64_t) (it - indices.begin());
+        }
+    }
+    if (pos < 0 || pos >= (int64_t) masses.size()) {
+        out_mass = 0.0f;
+        return false;
+    }
+    out_mass = masses[(size_t) pos];
+    if (out_mass <= 0.0f) {
+        return false;
+    }
+    if (dtype == LLAMA_PM_LATTICE_F32) {
+        const float * src = val_f32.data() + (size_t) pos * (size_t) value_dim;
+        std::memcpy(out_val_sum, src, (size_t) value_dim * sizeof(float));
+    } else if (dtype == LLAMA_PM_LATTICE_I8) {
+        const float sc = val_scales[(size_t) pos];
+        const uint8_t * src = val_bytes.data() + (size_t) pos * (size_t) packed_dim;
+        for (int32_t d = 0; d < value_dim; ++d) {
+            out_val_sum[d] = (float) static_cast<int8_t>(src[d]) * sc;
+        }
+    } else {
+        // Packed int4: lo nibble = even 2*i, hi nibble = odd 2*i + 1, value = (nibble - 7) * scale
+        const float sc = val_scales[(size_t) pos];
+        const uint8_t * src = val_bytes.data() + (size_t) pos * (size_t) packed_dim;
+        for (int32_t d = 0; d < value_dim; ++d) {
+            const uint8_t b = src[d >> 1];
+            const int32_t q = (d & 1) ? ((b >> 4) & 0x0F) : (b & 0x0F);
+            out_val_sum[d] = (float) (q - 7) * sc;
+        }
+    }
+    return true;
+}
+
+void llama_pm_lattice::finalize() {
+    num_levels = (int32_t) dyadic_depths.size();
+    step_deltas.resize((size_t) num_levels);
+    depths_f.resize((size_t) num_levels);
+    for (int32_t i = 0; i < num_levels; ++i) {
+        depths_f[(size_t) i] = (float) dyadic_depths[(size_t) i];
+        step_deltas[(size_t) i] = (i == 0)
+                ? (float) dyadic_depths[0]
+                : (float) (dyadic_depths[(size_t) i] - dyadic_depths[(size_t) i - 1]);
+    }
+    if (level_value_dims.size() != (size_t) num_levels) {
+        level_value_dims.assign((size_t) num_levels, value_dim);
+    }
+    // Build Pascal's triangle binomial table matching build_binomial_table
+    const int32_t max_d = num_levels > 0 ? dyadic_depths.back() : 8;
+    const int32_t max_n = std::max(max_d + simplex_dim + 4, 128);
+    const int32_t max_k = std::max(simplex_dim + 4, 36);
+    binom_stride = max_k + 1;
+    binom.assign((size_t) (max_n + 1) * (size_t) binom_stride, 0);
+    for (int32_t n = 0; n <= max_n; ++n) {
+        binom[(size_t) n * (size_t) binom_stride + 0] = 1;
+        const int32_t lim = std::min(n, max_k);
+        for (int32_t k = 1; k <= lim; ++k) {
+            binom[(size_t) n * (size_t) binom_stride + (size_t) k] =
+                    binom[(size_t) (n - 1) * (size_t) binom_stride + (size_t) (k - 1)] +
+                    binom[(size_t) (n - 1) * (size_t) binom_stride + (size_t) k];
+        }
+    }
+    has_nonzero_film       = vec_has_nonzero(film_proj_w);
+    has_nonzero_facets     = (num_node_facets > 1 && facet_rank > 0) && vec_has_nonzero(facet_up_w);
+    has_nonzero_depth_gate = vec_has_nonzero(depth_gate_proj_w);
+    has_nonzero_t_down     = vec_has_nonzero(t_down_w);
+    has_nonzero_erase      = vec_has_nonzero(erase_proj_w);
+    has_nonzero_halt       = vec_has_nonzero(halt_proj_w);
+    has_nonzero_nav        = !nav_to_step_w.empty() && nav_logit_bound > 0.0f && vec_has_nonzero(nav_to_step_w);
+
+    for (auto & lv : main_bank.levels) {
+        lv.build_index();
+    }
+    for (auto & kv : scope_banks) {
+        for (auto & lv : kv.second.levels) {
+            lv.build_index();
+        }
+    }
+}
+
+void llama_pm_lattice::read_bank_single_query(
+        const llama_pm_lattice_bank & bank,
+        const float * key,
+        float * out_value,
+        float * out_slots,
+        float * out_scores,
+        float & out_confidence,
+        float & out_occupancy,
+        bool  & out_hit) const {
+    const int32_t P  = num_paths;
+    const int32_t L  = num_levels;
+    const int32_t K  = simplex_dim;
+    const int32_t H  = router_hidden_dim;
+    const int32_t Ds = scratchpad_dim;
+    const int32_t Dv = value_dim;
+
+    // 1. Encode key context through SharedSimplexRouter backbone
+    std::vector<float> x_norm((size_t) key_dim);
+    std::vector<float> x_ln((size_t) key_dim);
+    l2_normalize_vec(key, x_norm.data(), key_dim, 1e-6f);
+    layer_norm_affine_vec(x_norm.data(), router_norm_w.data(), router_norm_b.data(), x_ln.data(), key_dim, 1e-5f);
+
+    std::vector<float> h((size_t) H);
+    linear_f32(router_fc1_w.data(), router_fc1_b.data(), x_ln.data(), h.data(), H, key_dim);
+    for (int32_t i = 0; i < H; ++i) {
+        h[(size_t) i] = silu_f32(h[(size_t) i]);
+    }
+    std::vector<float> h_tmp((size_t) H), h_up((size_t) H), h_dn((size_t) H);
+    for (const auto & blk : router_res_blocks) {
+        layer_norm_affine_vec(h.data(), blk.norm_w.data(), blk.norm_b.data(), h_tmp.data(), H, 1e-5f);
+        linear_f32(blk.up_w.data(), blk.up_b.data(), h_tmp.data(), h_up.data(), H, H);
+        for (int32_t i = 0; i < H; ++i) {
+            h_up[(size_t) i] = silu_f32(h_up[(size_t) i]);
+        }
+        linear_f32(blk.down_w.data(), blk.down_b.data(), h_up.data(), h_dn.data(), H, H);
+        for (int32_t i = 0; i < H; ++i) {
+            h[(size_t) i] += h_dn[(size_t) i];
+        }
+    }
+    layer_norm_affine_vec(h.data(), router_out_norm_w.data(), router_out_norm_b.data(), h_tmp.data(), H, 1e-5f);
+    h.swap(h_tmp);
+
+    std::vector<float> base_logits((size_t) P * (size_t) L * (size_t) K);
+    linear_f32(router_fc2_w.data(), router_fc2_b.data(), h.data(), base_logits.data(), P * L * K, H);
+
+    std::vector<float> q_ctx((size_t) Ds);
+    linear_f32(q_proj_w.data(), nullptr, h.data(), q_ctx.data(), Ds, H);
+
+    // 2. Closed-loop state-carrying neural walk across L consecutive levels
+    std::vector<float> u_curr((size_t) P * (size_t) K, 0.0f);
+    std::vector<float> scratchpad((size_t) P * (size_t) Ds, 0.0f);
+    std::vector<float> target_state((size_t) P * (size_t) Dv, 0.0f);
+    std::vector<float> rem_budget((size_t) P, 1.0f);
+    std::vector<float> total_val((size_t) Dv, 0.0f);
+    std::vector<float> path_occ_acc((size_t) P, 0.0f);
+    std::vector<float> lvl_vals((size_t) L * (size_t) Dv, 0.0f);
+    std::vector<float> lvl_confs((size_t) L, 0.0f);
+    float occ_acc  = 0.0f;
+    float cons_acc = 0.0f;
+    int32_t levels_executed = 0;
+
+    // Reusable per-level scratch buffers
+    std::vector<float> logits_l((size_t) K), p_l((size_t) K), p_prev((size_t) K), s_l((size_t) K);
+    std::vector<float> pos_delta((size_t) K), nav_delta((size_t) K), s_norm((size_t) Ds);
+    std::vector<int64_t> slot_idx((size_t) K);
+    std::vector<float> bary_w((size_t) K);
+    std::vector<int32_t> y_floor((size_t) std::max(1, K - 1));
+    std::vector<float>   y_frac((size_t) std::max(1, K - 1));
+    std::vector<int32_t> ord_y((size_t) std::max(1, K - 1));
+    std::vector<int64_t> inc_vals((size_t) std::max(1, K - 1));
+
+    int32_t max_dl = Dv;
+    for (int32_t d_l : level_value_dims) max_dl = std::max(max_dl, d_l);
+    std::vector<float> row_val_sum((size_t) max_dl);
+    std::vector<float> pv_raw((size_t) P * (size_t) max_dl);
+    std::vector<float> pv_f((size_t) P * (size_t) Dv);
+    std::vector<float> pv_cond((size_t) P * (size_t) Dv);
+    std::vector<float> path_occ((size_t) P);
+    std::vector<float> read_s((size_t) P * (size_t) Ds);
+    std::vector<float> q_gated((size_t) P * (size_t) Ds);
+    std::vector<float> s_curr((size_t) P * (size_t) Ds);
+    std::vector<float> step_delta((size_t) P * (size_t) Dv);
+
+    std::vector<float> q_exp((size_t) Ds), film_in((size_t) Ds), film_raw((size_t) Dv);
+    std::vector<float> f_logits((size_t) std::max(1, num_node_facets));
+    std::vector<float> f_hidden((size_t) std::max(1, num_node_facets * std::max(1, facet_rank)));
+    std::vector<float> f_up_out((size_t) Dv);
+    std::vector<float> s_in((size_t) (3 * Ds)), s_gu((size_t) (2 * std::max(1, ffn_h_s))), s_act((size_t) std::max(1, ffn_h_s)), ds((size_t) Ds);
+    std::vector<float> s_m((size_t) P * (size_t) Ds), q_p((size_t) P * (size_t) Ds), k_p((size_t) P * (size_t) Ds), v_p((size_t) P * (size_t) Ds);
+    std::vector<float> mixed((size_t) Ds), path_out_v((size_t) Ds);
+    std::vector<float> t_ctx((size_t) Ds), t_in((size_t) (4 * Ds)), t_gu((size_t) (2 * std::max(1, ffn_h_v))), t_act((size_t) std::max(1, ffn_h_v));
+    std::vector<float> dy((size_t) Dv), content_v((size_t) Dv), erase_raw((size_t) Dv), t_norm((size_t) Dv);
+
+    const float eff_temp = std::max(router_temp, 1e-3f);
+    const float inv_sqrt_ds = 1.0f / std::sqrt((float) Ds);
+    const float default_erase = 1.0f / (1.0f + std::exp(3.0f));
+    const float default_halt  = 1.0f / (1.0f + std::exp(4.0f));
+
+    for (int32_t lvl = 0; lvl < L; ++lvl) {
+        const int32_t d_depth = dyadic_depths[(size_t) lvl];
+        const int32_t d_l     = level_value_dims[(size_t) lvl];
+        const float   scale_l = level_scales[(size_t) lvl];
+        const llama_pm_lattice_level_data & lv_tbl = bank.levels[(size_t) lvl];
+
+        // 2a. Advance each path p by one curved step, Kuhn-rank, and gather active vertices
+        for (int32_t p = 0; p < P; ++p) {
+            const float * bl = base_logits.data() + ((size_t) p * (size_t) L + (size_t) lvl) * (size_t) K;
+            std::memcpy(logits_l.data(), bl, (size_t) K * sizeof(float));
+            if (lvl > 0) {
+                if (!pos_to_step_w.empty()) {
+                    const float inv_d_prev = 1.0f / depths_f[(size_t) (lvl - 1)];
+                    const float * u_p = u_curr.data() + (size_t) p * (size_t) K;
+                    for (int32_t c = 0; c < K; ++c) p_prev[(size_t) c] = u_p[(size_t) c] * inv_d_prev;
+                    const float * w_pos = pos_to_step_w.data() + (size_t) lvl * (size_t) K * (size_t) K;
+                    linear_f32(w_pos, nullptr, p_prev.data(), pos_delta.data(), K, K);
+                    for (int32_t c = 0; c < K; ++c) logits_l[(size_t) c] += pos_delta[(size_t) c];
+                }
+                if (has_nonzero_nav) {
+                    const float * sc_p = scratchpad.data() + (size_t) p * (size_t) Ds;
+                    rms_norm_zero_safe_vec(sc_p, s_norm.data(), Ds, 1e-6f);
+                    const float * w_nav = nav_to_step_w.data() + (size_t) lvl * (size_t) K * (size_t) Ds;
+                    linear_f32(w_nav, nullptr, s_norm.data(), nav_delta.data(), K, Ds);
+                    const float nav_g = !nav_level_logits.empty() ? sigmoid_f32(nav_level_logits[(size_t) lvl]) : 1.0f;
+                    const float bound = nav_g * nav_logit_bound;
+                    for (int32_t c = 0; c < K; ++c) logits_l[(size_t) c] += bound * std::tanh(nav_delta[(size_t) c]);
+                }
+            }
+            // Sparse top-k softmax
+            std::fill(s_l.begin(), s_l.end(), 0.0f);
+            if (step_top_k < K) {
+                std::vector<int32_t> top_ids((size_t) K);
+                std::iota(top_ids.begin(), top_ids.end(), 0);
+                std::partial_sort(top_ids.begin(), top_ids.begin() + step_top_k, top_ids.end(),
+                        [&](int32_t a, int32_t b) { return logits_l[(size_t) a] > logits_l[(size_t) b]; });
+                float max_v = logits_l[(size_t) top_ids[0]] / eff_temp;
+                double esum = 0.0;
+                for (int32_t j = 0; j < step_top_k; ++j) {
+                    const float v = std::exp(logits_l[(size_t) top_ids[(size_t) j]] / eff_temp - max_v);
+                    s_l[(size_t) top_ids[(size_t) j]] = v;
+                    esum += (double) v;
+                }
+                for (int32_t j = 0; j < step_top_k; ++j) {
+                    s_l[(size_t) top_ids[(size_t) j]] = (float) ((double) s_l[(size_t) top_ids[(size_t) j]] / std::max(esum, 1e-12));
+                }
+            } else {
+                float max_v = -1e30f;
+                for (int32_t c = 0; c < K; ++c) max_v = std::max(max_v, logits_l[(size_t) c] / eff_temp);
+                double esum = 0.0;
+                for (int32_t c = 0; c < K; ++c) {
+                    s_l[(size_t) c] = std::exp(logits_l[(size_t) c] / eff_temp - max_v);
+                    esum += (double) s_l[(size_t) c];
+                }
+                for (int32_t c = 0; c < K; ++c) {
+                    s_l[(size_t) c] = (float) ((double) s_l[(size_t) c] / std::max(esum, 1e-12));
+                }
+            }
+            float * u_p = u_curr.data() + (size_t) p * (size_t) K;
+            const float delta_l = step_deltas[(size_t) lvl];
+            const float inv_d_l = 1.0f / depths_f[(size_t) lvl];
+            double p_sum = 0.0;
+            for (int32_t c = 0; c < K; ++c) {
+                u_p[(size_t) c] += s_l[(size_t) c] * delta_l;
+                p_l[(size_t) c]  = u_p[(size_t) c] * inv_d_l;
+                p_sum += (double) p_l[(size_t) c];
+            }
+
+            // Exact Kuhn barycentric triangulation + Pascal algebraic rank (bit-exact tie-break!)
+            const int32_t m_dim = K - 1;
+            const float p_scale = (float) d_depth / (float) std::max(p_sum, 1e-7);
+            float csum = 0.0f;
+            for (int32_t j = 0; j < m_dim; ++j) {
+                csum += p_l[(size_t) j] * p_scale;
+                const float yj = std::max(0.0f, std::min((float) d_depth, csum));
+                const int32_t fl = (int32_t) std::floor(yj);
+                y_floor[(size_t) j] = fl;
+                y_frac[(size_t) j]  = std::max(0.0f, std::min(1.0f, yj - (float) fl));
+                // Reversed index order matches torch.argsort(flip(y_frac), descending=True, stable=True)
+                ord_y[(size_t) j] = (m_dim - 1) - j;
+            }
+            std::stable_sort(ord_y.begin(), ord_y.end(), [&](int32_t a, int32_t b) {
+                return y_frac[(size_t) a] > y_frac[(size_t) b];
+            });
+            for (int32_t v = 0; v < K; ++v) {
+                const float prev_g = (v == 0) ? 1.0f : y_frac[(size_t) ord_y[(size_t) (v - 1)]];
+                const float next_g = (v == m_dim) ? 0.0f : y_frac[(size_t) ord_y[(size_t) v]];
+                bary_w[(size_t) v] = std::max(0.0f, prev_g - next_g);
+            }
+            int64_t r0 = 0;
+            for (int32_t j = 0; j < m_dim; ++j) {
+                const int32_t b0 = y_floor[(size_t) j] + j;
+                r0 += binom[(size_t) b0 * (size_t) binom_stride + (size_t) (j + 1)];
+                inc_vals[(size_t) j] = (y_floor[(size_t) j] < d_depth)
+                        ? binom[(size_t) b0 * (size_t) binom_stride + (size_t) j]
+                        : 0;
+            }
+            slot_idx[0] = r0;
+            for (int32_t v = 0; v < m_dim; ++v) {
+                slot_idx[(size_t) (v + 1)] = slot_idx[(size_t) v] + inc_vals[(size_t) ord_y[(size_t) v]];
+            }
+
+            // Gather active vertices from sparse/direct level table
+            float * pv_p = pv_raw.data() + (size_t) p * (size_t) d_l;
+            std::fill(pv_p, pv_p + d_l, 0.0f);
+            float po_p = 0.0f;
+            for (int32_t v = 0; v < K; ++v) {
+                const float bw = bary_w[(size_t) v];
+                if (bw <= 0.0f) continue;
+                float m_v = 0.0f;
+                if (!lv_tbl.lookup_row(slot_idx[(size_t) v], m_v, row_val_sum.data())) continue;
+                const float occ_v = m_v / (m_v + alpha);
+                const float w_occ = bw * occ_v;
+                po_p += w_occ;
+                const float coeff = (w_occ / std::max(m_v, 1e-6f)) * scale_l;
+                for (int32_t dd = 0; dd < d_l; ++dd) {
+                    pv_p[dd] += coeff * row_val_sum[(size_t) dd];
+                }
+            }
+            path_occ[(size_t) p] = po_p;
+        }
+
+        // Compute level occupancy & path consensus
+        double po_sum = 0.0, root_sum = 0.0;
+        for (int32_t p = 0; p < P; ++p) {
+            const float po = path_occ[(size_t) p];
+            po_sum += (double) po;
+            root_sum += (po > 0.0f) ? std::sqrt((double) std::max(po, 1e-12f)) : 0.0;
+        }
+        const float lo = (float) (po_sum / (double) P);
+        const float mean_root = (float) (root_sum / (double) P);
+        const float lc = std::max(0.0f, std::min(1.0f, mean_root * mean_root));
+
+        // 2b. Walker step_level: project_level_read + FiLM + 4-facet micro-experts + scratchpad SwiGLU
+        const float * lvl_e = level_emb.data() + (size_t) lvl * (size_t) Ds;
+        for (int32_t i = 0; i < Ds; ++i) q_exp[(size_t) i] = q_ctx[(size_t) i] + lvl_e[(size_t) i];
+        const float w_s = sigmoid_f32(scratch_level_logits[(size_t) lvl]);
+
+        for (int32_t p = 0; p < P; ++p) {
+            const float * pv_raw_p = pv_raw.data() + (size_t) p * (size_t) d_l;
+            float * pv_fp = pv_f.data() + (size_t) p * (size_t) Dv;
+            if (!level_read_projs_w[(size_t) lvl].empty()) {
+                linear_f32(level_read_projs_w[(size_t) lvl].data(), nullptr, pv_raw_p, pv_fp, Dv, d_l);
+            } else {
+                std::memcpy(pv_fp, pv_raw_p, (size_t) Dv * sizeof(float));
+            }
+            const float occ_p = std::max(0.0f, path_occ[(size_t) p]);
+            const float * s_prev_p = scratchpad.data() + (size_t) p * (size_t) Ds;
+            rms_norm_zero_safe_vec(s_prev_p, s_norm.data(), Ds, 1e-6f);
+            for (int32_t i = 0; i < Ds; ++i) film_in[(size_t) i] = q_exp[(size_t) i] + s_norm[(size_t) i];
+
+            float * pvc = pv_cond.data() + (size_t) p * (size_t) Dv;
+            if (has_nonzero_film) {
+                linear_f32(film_proj_w.data(), nullptr, film_in.data(), film_raw.data(), Dv, Ds);
+                for (int32_t d = 0; d < Dv; ++d) {
+                    pvc[d] = pv_fp[d] * (1.0f + 0.5f * std::tanh(film_raw[(size_t) d]));
+                }
+            } else {
+                std::memcpy(pvc, pv_fp, (size_t) Dv * sizeof(float));
+            }
+            if (has_nonzero_facets) {
+                linear_f32(facet_router_w.data(), nullptr, film_in.data(), f_logits.data(), num_node_facets, Ds);
+                float max_fl = -1e30f;
+                for (int32_t f = 0; f < num_node_facets; ++f) max_fl = std::max(max_fl, f_logits[(size_t) f]);
+                double fsum = 0.0;
+                for (int32_t f = 0; f < num_node_facets; ++f) {
+                    f_logits[(size_t) f] = std::exp(f_logits[(size_t) f] - max_fl);
+                    fsum += (double) f_logits[(size_t) f];
+                }
+                for (int32_t f = 0; f < num_node_facets; ++f) {
+                    f_logits[(size_t) f] = (float) ((double) f_logits[(size_t) f] / std::max(fsum, 1e-12));
+                }
+                const int32_t fr_tot = num_node_facets * facet_rank;
+                linear_f32(facet_down_w.data(), nullptr, pv_fp, f_hidden.data(), fr_tot, Dv);
+                for (int32_t f = 0; f < num_node_facets; ++f) {
+                    const float fw = f_logits[(size_t) f];
+                    for (int32_t r = 0; r < facet_rank; ++r) {
+                        f_hidden[(size_t) (f * facet_rank + r)] *= fw;
+                    }
+                }
+                linear_f32(facet_up_w.data(), nullptr, f_hidden.data(), f_up_out.data(), Dv, fr_tot);
+                for (int32_t d = 0; d < Dv; ++d) pvc[d] += f_up_out[(size_t) d];
+            }
+
+            float * rs_p = read_s.data() + (size_t) p * (size_t) Ds;
+            float * qg_p = q_gated.data() + (size_t) p * (size_t) Ds;
+            linear_f32(val_to_scratch_w.data(), nullptr, pvc, rs_p, Ds, Dv);
+            for (int32_t i = 0; i < Ds; ++i) {
+                qg_p[i] = q_exp[(size_t) i] * occ_p;
+                s_in[(size_t) i]          = s_norm[(size_t) i];
+                s_in[(size_t) (Ds + i)]   = rs_p[i];
+                s_in[(size_t) (2*Ds + i)] = qg_p[i];
+            }
+            linear_f32(s_gate_up_w.data(), nullptr, s_in.data(), s_gu.data(), 2 * ffn_h_s, 3 * Ds);
+            for (int32_t i = 0; i < ffn_h_s; ++i) {
+                s_act[(size_t) i] = silu_f32(s_gu[(size_t) i]) * s_gu[(size_t) (ffn_h_s + i)];
+            }
+            linear_f32(s_down_w.data(), nullptr, s_act.data(), ds.data(), Ds, ffn_h_s);
+            const float g_s = w_s * occ_p;
+            float * sc_p = s_curr.data() + (size_t) p * (size_t) Ds;
+            for (int32_t i = 0; i < Ds; ++i) {
+                sc_p[i] = s_prev_p[i] + g_s * ds[(size_t) i];
+            }
+        }
+
+        // 2c. Cross-path P x P occupancy-gated mixing
+        if (P > 1) {
+            for (int32_t p = 0; p < P; ++p) {
+                rms_norm_zero_safe_vec(s_curr.data() + (size_t) p * (size_t) Ds, s_m.data() + (size_t) p * (size_t) Ds, Ds, 1e-6f);
+                linear_f32(path_q_w.data(), nullptr, s_m.data() + (size_t) p * (size_t) Ds, q_p.data() + (size_t) p * (size_t) Ds, Ds, Ds);
+                linear_f32(path_k_w.data(), nullptr, s_m.data() + (size_t) p * (size_t) Ds, k_p.data() + (size_t) p * (size_t) Ds, Ds, Ds);
+                linear_f32(path_v_w.data(), nullptr, s_m.data() + (size_t) p * (size_t) Ds, v_p.data() + (size_t) p * (size_t) Ds, Ds, Ds);
+            }
+            std::vector<float> al((size_t) P), aw((size_t) P);
+            for (int32_t p = 0; p < P; ++p) {
+                const float * qp = q_p.data() + (size_t) p * (size_t) Ds;
+                float max_a = -1e30f;
+                for (int32_t j = 0; j < P; ++j) {
+                    const float a = dot_f32(qp, k_p.data() + (size_t) j * (size_t) Ds, Ds) * inv_sqrt_ds;
+                    al[(size_t) j] = a;
+                    max_a = std::max(max_a, a);
+                }
+                double esum = 0.0;
+                for (int32_t j = 0; j < P; ++j) {
+                    aw[(size_t) j] = std::exp(al[(size_t) j] - max_a);
+                    esum += (double) aw[(size_t) j];
+                }
+                double raw_sum = 0.0;
+                for (int32_t j = 0; j < P; ++j) {
+                    aw[(size_t) j] = (float) ((double) aw[(size_t) j] / std::max(esum, 1e-12)) * std::max(0.0f, path_occ[(size_t) j]);
+                    raw_sum += (double) aw[(size_t) j];
+                }
+                const float inv_rs = 1.0f / (float) std::max(raw_sum, 1e-6);
+                std::fill(mixed.begin(), mixed.end(), 0.0f);
+                for (int32_t j = 0; j < P; ++j) {
+                    const float wj = aw[(size_t) j] * inv_rs;
+                    const float * vj = v_p.data() + (size_t) j * (size_t) Ds;
+                    for (int32_t i = 0; i < Ds; ++i) mixed[(size_t) i] += wj * vj[i];
+                }
+                linear_f32(path_out_w.data(), nullptr, mixed.data(), path_out_v.data(), Ds, Ds);
+                float * sc_p = s_curr.data() + (size_t) p * (size_t) Ds;
+                for (int32_t i = 0; i < Ds; ++i) sc_p[i] += path_out_v[(size_t) i];
+            }
+        }
+        scratchpad.swap(s_curr);
+
+        // 2d. Target SwiGLU + erase gate + ACT rem_budget + occupancy-weighted pool_paths
+        const float w_t = sigmoid_f32(target_level_logits[(size_t) lvl]);
+        double occ_sum_p = 0.0;
+        for (int32_t p = 0; p < P; ++p) occ_sum_p += (double) std::max(0.0f, path_occ[(size_t) p]);
+        const float pool_denom = (float) std::max(occ_sum_p, (double) std::max(alpha, 1e-6f));
+
+        float * lv_out = lvl_vals.data() + (size_t) lvl * (size_t) Dv;
+        std::fill(lv_out, lv_out + Dv, 0.0f);
+        double halted_sum = 0.0;
+
+        for (int32_t p = 0; p < P; ++p) {
+            const float occ_p = std::max(0.0f, path_occ[(size_t) p]);
+            const float rem_p = rem_budget[(size_t) p];
+            rms_norm_zero_safe_vec(scratchpad.data() + (size_t) p * (size_t) Ds, s_norm.data(), Ds, 1e-6f);
+            const float dyn_g = has_nonzero_depth_gate
+                    ? (2.0f * sigmoid_f32(dot_f32(depth_gate_proj_w.data(), s_norm.data(), Ds)))
+                    : 1.0f;
+            const float write_g = w_t * dyn_g * rem_p;
+
+            const float * pvc = pv_cond.data() + (size_t) p * (size_t) Dv;
+            linear_f32(val_to_target_w.data(), nullptr, pvc, content_v.data(), Dv, Dv);
+            float * t_prev_p = target_state.data() + (size_t) p * (size_t) Dv;
+
+            if (has_nonzero_t_down) {
+                rms_norm_zero_safe_vec(t_prev_p, t_norm.data(), Dv, 1e-6f);
+                linear_f32(target_to_ctx_w.data(), nullptr, t_norm.data(), t_ctx.data(), Ds, Dv);
+                const float * rs_p = read_s.data() + (size_t) p * (size_t) Ds;
+                const float * qg_p = q_gated.data() + (size_t) p * (size_t) Ds;
+                for (int32_t i = 0; i < Ds; ++i) {
+                    t_in[(size_t) i]          = t_ctx[(size_t) i];
+                    t_in[(size_t) (Ds + i)]   = rs_p[i];
+                    t_in[(size_t) (2*Ds + i)] = s_norm[(size_t) i];
+                    t_in[(size_t) (3*Ds + i)] = qg_p[i];
+                }
+                linear_f32(t_gate_up_w.data(), nullptr, t_in.data(), t_gu.data(), 2 * ffn_h_v, 4 * Ds);
+                for (int32_t i = 0; i < ffn_h_v; ++i) {
+                    t_act[(size_t) i] = silu_f32(t_gu[(size_t) i]) * t_gu[(size_t) (ffn_h_v + i)];
+                }
+                linear_f32(t_down_w.data(), nullptr, t_act.data(), dy.data(), Dv, ffn_h_v);
+                for (int32_t d = 0; d < Dv; ++d) content_v[(size_t) d] += occ_p * dy[(size_t) d];
+            }
+
+            const float pool_w = occ_p / pool_denom;
+            if (has_nonzero_erase) {
+                linear_f32(erase_proj_w.data(), nullptr, s_norm.data(), erase_raw.data(), Dv, Ds);
+                for (int32_t d = 0; d < Dv; ++d) {
+                    const float eg = occ_p * rem_p * sigmoid_f32(erase_raw[(size_t) d] - 3.0f);
+                    const float sd = write_g * content_v[(size_t) d] - eg * t_prev_p[d];
+                    t_prev_p[d] += sd;
+                    lv_out[d]   += pool_w * sd;
+                }
+            } else {
+                const float eg = occ_p * rem_p * default_erase;
+                for (int32_t d = 0; d < Dv; ++d) {
+                    const float sd = write_g * content_v[(size_t) d] - eg * t_prev_p[d];
+                    t_prev_p[d] += sd;
+                    lv_out[d]   += pool_w * sd;
+                }
+            }
+
+            const float h_step = has_nonzero_halt
+                    ? (occ_p * sigmoid_f32(dot_f32(halt_proj_w.data(), s_norm.data(), Ds) - 4.0f))
+                    : (occ_p * default_halt);
+            rem_budget[(size_t) p] = rem_p * (1.0f - h_step);
+            halted_sum += (double) (1.0f - rem_budget[(size_t) p]);
+            path_occ_acc[(size_t) p] += occ_p;
+        }
+
+        for (int32_t d = 0; d < Dv; ++d) total_val[(size_t) d] += lv_out[d];
+        lvl_confs[(size_t) lvl] = lc;
+        occ_acc  += lo;
+        cons_acc += lc;
+        levels_executed += 1;
+
+        if (early_exit_threshold > 0.0f && (lvl + 1) < L && ((float) (halted_sum / (double) P) >= early_exit_threshold)) {
+            break;
+        }
+    }
+
+    const float denom_l = (float) std::max(levels_executed, 1);
+    const float mean_occ = occ_acc / denom_l;
+    const float conf     = std::max(0.0f, std::min(1.0f, cons_acc / denom_l));
+    const bool  hit      = (mean_occ > 0.0f) && (conf >= min_hit_confidence);
+
+    out_hit        = hit;
+    out_confidence = hit ? conf : 0.0f;
+    out_occupancy  = hit ? mean_occ : 0.0f;
+    if (!hit) {
+        std::fill(out_value, out_value + Dv, 0.0f);
+        if (out_slots)  std::fill(out_slots,  out_slots  + (size_t) (L + P) * (size_t) Dv, 0.0f);
+        if (out_scores) std::fill(out_scores, out_scores + (size_t) (L + P), 0.0f);
+        return;
+    }
+
+    std::memcpy(out_value, total_val.data(), (size_t) Dv * sizeof(float));
+    if (out_slots) {
+        std::memcpy(out_slots, lvl_vals.data(), (size_t) L * (size_t) Dv * sizeof(float));
+        std::memcpy(out_slots + (size_t) L * (size_t) Dv, target_state.data(), (size_t) P * (size_t) Dv * sizeof(float));
+    }
+    if (out_scores) {
+        std::memcpy(out_scores, lvl_confs.data(), (size_t) L * sizeof(float));
+        for (int32_t p = 0; p < P; ++p) {
+            out_scores[(size_t) (L + p)] = std::max(0.0f, std::min(1.0f, path_occ_acc[(size_t) p] / denom_l));
+        }
+    }
+}
+
+void llama_pm_lattice::read_single(
+        const float * key,
+        const std::vector<std::string> * scopes,
+        float * out_value,
+        float * out_rich_slots,
+        float * out_rich_scores,
+        bool  * out_hit) const {
+    const int32_t Q  = std::max(1, num_queries);
+    const int32_t Kq = num_levels + num_paths;
+    const int32_t Dv = value_dim;
+
+    std::fill(out_value, out_value + Dv, 0.0f);
+    if (out_rich_slots)  std::fill(out_rich_slots,  out_rich_slots  + (size_t) Q * (size_t) Kq * (size_t) Dv, 0.0f);
+    if (out_rich_scores) std::fill(out_rich_scores, out_rich_scores + (size_t) Q * (size_t) Kq, 0.0f);
+    if (out_hit) *out_hit = false;
+
+    // Select banks matching LatticePositionKB._select_banks_for_scope
+    std::vector<const llama_pm_lattice_bank *> banks;
+    if (scopes == nullptr || scopes->empty() || scope_banks.empty()) {
+        banks.push_back(&main_bank);
+    } else {
+        for (const auto & sc : *scopes) {
+            auto it = scope_banks.find(sc);
+            if (it != scope_banks.end()) {
+                banks.push_back(&it->second);
+            }
+        }
+    }
+    if (banks.empty()) {
+        return;
+    }
+
+    // Build Q facet query vectors (MultiQueryLatticeProjector if Q > 1, else single key)
+    std::vector<float> q_vecs((size_t) Q * (size_t) key_dim);
+    if (Q > 1 && !mq_proj_w.empty()) {
+        linear_f32(mq_proj_w.data(), nullptr, key, q_vecs.data(), Q * key_dim, key_dim);
+        for (int32_t q = 0; q < Q; ++q) {
+            float * qp = q_vecs.data() + (size_t) q * (size_t) key_dim;
+            l2_normalize_vec(qp, qp, key_dim, 1e-6f);
+        }
+    } else {
+        std::memcpy(q_vecs.data(), key, (size_t) key_dim * sizeof(float));
+    }
+
+    std::vector<float> tmp_v((size_t) Dv);
+    std::vector<float> tmp_s((size_t) Kq * (size_t) Dv);
+    std::vector<float> tmp_c((size_t) Kq);
+    bool any_hit = false;
+    const float inv_q = 1.0f / (float) Q;
+
+    for (int32_t q = 0; q < Q; ++q) {
+        const float * qk = q_vecs.data() + (size_t) q * (size_t) key_dim;
+        float * q_slots  = out_rich_slots  ? (out_rich_slots  + (size_t) q * (size_t) Kq * (size_t) Dv) : nullptr;
+        float * q_scores = out_rich_scores ? (out_rich_scores + (size_t) q * (size_t) Kq) : nullptr;
+
+        for (const auto * bank_ptr : banks) {
+            float conf = 0.0f, occ = 0.0f;
+            bool b_hit = false;
+            read_bank_single_query(
+                    *bank_ptr, qk, tmp_v.data(),
+                    q_slots  ? tmp_s.data() : nullptr,
+                    q_scores ? tmp_c.data() : nullptr,
+                    conf, occ, b_hit);
+            if (b_hit) any_hit = true;
+            for (int32_t d = 0; d < Dv; ++d) {
+                out_value[d] += inv_q * tmp_v[(size_t) d];
+            }
+            if (q_slots) {
+                for (size_t i = 0; i < (size_t) Kq * (size_t) Dv; ++i) {
+                    q_slots[i] += tmp_s[i];
+                }
+            }
+            if (q_scores) {
+                for (int32_t i = 0; i < Kq; ++i) {
+                    q_scores[i] = std::max(q_scores[i], tmp_c[(size_t) i]);
+                }
+            }
+        }
+    }
+    if (out_hit) *out_hit = any_hit;
+}
+
 bool llama_position_memory::resolve_scope_mask(
         const std::string & req_scope,
         std::vector<uint8_t> & allowed) const {
@@ -382,12 +1206,21 @@ void llama_position_memory::lookup_single(
         const float * hidden,
         float       * out_value,
         bool        * out_hit,
-        const std::vector<uint8_t> * allowed_scopes) const {
+        const std::vector<uint8_t> * allowed_scopes,
+        const std::vector<std::string> * req_scope_names,
+        float       * out_rich_slots,
+        float       * out_rich_scores) const {
+    if (lattice.active) {
+        lattice.read_single(q_norm, req_scope_names, out_value, out_rich_slots, out_rich_scores, out_hit);
+        return;
+    }
     std::fill(out_value, out_value + value_dim, 0.0f);
     if (out_hit) {
         *out_hit = false;
     }
     if (kb_records <= 0 || top_k <= 0) {
+        if (out_rich_slots)  std::fill(out_rich_slots,  out_rich_slots  + value_dim, 0.0f);
+        if (out_rich_scores) out_rich_scores[0] = 0.0f;
         return;
     }
 
@@ -592,10 +1425,14 @@ void llama_position_memory::retrieve_tokens(
         return;
     }
 
+    const int32_t stride   = retrieve_pack_stride();
+    const bool    pack_rich = needs_rich_pack();
+    const int32_t k_rich   = rich_slot_count();
+
     const bool global_on = enabled.load(std::memory_order_relaxed);
     if (!global_on) {
-        std::fill(out_retrieved + (size_t) t0 * (size_t) value_dim,
-                  out_retrieved + (size_t) t1 * (size_t) value_dim, 0.0f);
+        std::fill(out_retrieved + (size_t) t0 * (size_t) stride,
+                  out_retrieved + (size_t) t1 * (size_t) stride, 0.0f);
         return;
     }
 
@@ -610,9 +1447,9 @@ void llama_position_memory::retrieve_tokens(
     for (int64_t t = t0; t < t1; ++t) {
         const llama_seq_id seq_id = meta[4 * t + 0];
         const int32_t tok_enabled = meta[4 * t + 1];
-        float * dst = out_retrieved + (size_t) t * (size_t) value_dim;
+        float * dst = out_retrieved + (size_t) t * (size_t) stride;
         if (!tok_enabled) {
-            std::fill(dst, dst + value_dim, 0.0f);
+            std::fill(dst, dst + stride, 0.0f);
             continue;
         }
         const float * h_row = hidden + (size_t) t * (size_t) hidden_dim;
@@ -636,8 +1473,21 @@ void llama_position_memory::retrieve_tokens(
         const std::string seq_scope = seq_state ? seq_state->get_scope(seq_id) : std::string();
         const std::string & eff_scope = seq_scope.empty() ? scope : seq_scope;
         std::vector<uint8_t> allowed_scopes;
-        const bool has_scope_filter = resolve_scope_mask(eff_scope, allowed_scopes);
-        lookup_single(q_norm.data(), h_row, dst, &hit, has_scope_filter ? &allowed_scopes : nullptr);
+        const bool has_scope_filter = !lattice.active && resolve_scope_mask(eff_scope, allowed_scopes);
+        std::vector<std::string> req_scope_names;
+        const bool has_lattice_scopes = lattice.active && parse_scope_names(eff_scope, req_scope_names);
+
+        float * dst_slots  = pack_rich ? (dst + (size_t) value_dim) : nullptr;
+        float * dst_scores = pack_rich ? (dst + (size_t) value_dim * (size_t) (1 + k_rich)) : nullptr;
+        lookup_single(
+                q_norm.data(), h_row, dst, &hit,
+                has_scope_filter ? &allowed_scopes : nullptr,
+                has_lattice_scopes ? &req_scope_names : nullptr,
+                dst_slots, dst_scores);
+        if (pack_rich && !lattice.active) {
+            std::memcpy(dst_slots, dst, (size_t) value_dim * sizeof(float));
+            dst_scores[0] = hit ? 1.0f : 0.0f;
+        }
         local_tokens += 1;
         if (hit) {
             local_hits += 1;
@@ -671,6 +1521,7 @@ void llama_position_memory::encode_ffn_context(
         return;
     }
     const int32_t ctx_dim = ffn_hyperlora.context_dim;
+    const int32_t stride  = retrieve_pack_stride();
     const int64_t t0 = (n_tokens * ith) / nth;
     const int64_t t1 = (n_tokens * (ith + 1)) / nth;
     if (t0 >= t1) {
@@ -684,10 +1535,84 @@ void llama_position_memory::encode_ffn_context(
 
     std::vector<float> v_bound((size_t) value_dim);
     for (int64_t t = t0; t < t1; ++t) {
-        const float * v = retrieved + (size_t) t * (size_t) value_dim;
+        const float * v = retrieved + (size_t) t * (size_t) stride;
         float * z       = out_z     + (size_t) t * (size_t) ctx_dim;
         soft_rms_bound_vec(v, v_bound.data(), value_dim);
         linear_f32(ffn_hyperlora.value_proj_w.data(), nullptr, v_bound.data(), z, ctx_dim, value_dim);
+    }
+}
+
+void llama_position_memory::apply_layer_control(
+        int32_t il,
+        const float * hidden,
+        const float * retrieved,
+        const float * query_hidden,
+        const int32_t * meta,
+        int64_t n_tokens,
+        int ith,
+        int nth,
+        float * out_hidden) const {
+    const int64_t t0 = (n_tokens * ith) / nth;
+    const int64_t t1 = (n_tokens * (ith + 1)) / nth;
+    if (t0 >= t1) {
+        return;
+    }
+    const auto it = control_projector.layers.find(il);
+    if (!enabled.load(std::memory_order_relaxed) || !control_projector.active || it == control_projector.layers.end()) {
+        std::memcpy(out_hidden + (size_t) t0 * (size_t) hidden_dim,
+                    hidden     + (size_t) t0 * (size_t) hidden_dim,
+                    (size_t) (t1 - t0) * (size_t) hidden_dim * sizeof(float));
+        return;
+    }
+    const auto & cl = it->second;
+    const float eff_g = control_projector.max_gate_scale * std::tanh(cl.control_gate);
+    const int32_t stride  = retrieve_pack_stride();
+    const int32_t k_rich  = rich_slot_count();
+    const int32_t ctx_dim = control_projector.context_dim;
+
+    std::vector<float> qh_norm((size_t) hidden_dim), q_base((size_t) ctx_dim);
+    std::vector<float> sb((size_t) value_dim), k_s((size_t) k_rich * (size_t) ctx_dim), v_s((size_t) k_rich * (size_t) ctx_dim);
+    std::vector<float> ctx((size_t) ctx_dim), delta((size_t) hidden_dim);
+
+    double norm_sum = 0.0;
+    int64_t norm_cnt = 0;
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const float * h_row = hidden + (size_t) t * (size_t) hidden_dim;
+        float * dst = out_hidden + (size_t) t * (size_t) hidden_dim;
+        if (!meta[4 * t + 1] || eff_g == 0.0f) {
+            std::memcpy(dst, h_row, (size_t) hidden_dim * sizeof(float));
+            continue;
+        }
+        const float * pack   = retrieved + (size_t) t * (size_t) stride;
+        const float * slots  = pack + (size_t) value_dim;
+        const float * scores = pack + (size_t) value_dim * (size_t) (1 + k_rich);
+        const float * qh_row = query_hidden + (size_t) t * (size_t) hidden_dim;
+
+        rms_norm_zero_safe_vec(qh_row, qh_norm.data(), hidden_dim, 1e-6f);
+        linear_f32(control_projector.q_proj_w.data(), nullptr, qh_norm.data(), q_base.data(), ctx_dim, hidden_dim);
+        for (int32_t k = 0; k < k_rich; ++k) {
+            soft_rms_bound_vec(slots + (size_t) k * (size_t) value_dim, sb.data(), value_dim);
+            linear_f32(control_projector.k_proj_w.data(), nullptr, sb.data(), k_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
+            linear_f32(control_projector.v_proj_w.data(), nullptr, sb.data(), v_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
+        }
+        cross_attend_rich_slots_single(
+                q_base.data(), k_s.data(), v_s.data(), scores,
+                cl.slot_attn_logits.data(), control_projector.max_slots, control_projector.score_scale,
+                k_rich, ctx_dim, ctx.data());
+        linear_f32(cl.layer_proj_w.data(), nullptr, ctx.data(), delta.data(), hidden_dim, ctx_dim);
+        double sq = 0.0;
+        for (int32_t d = 0; d < hidden_dim; ++d) {
+            const float dv = delta[(size_t) d] * eff_g;
+            dst[d] = h_row[d] + dv;
+            sq += (double) dv * (double) dv;
+        }
+        norm_sum += std::sqrt(sq);
+        norm_cnt += 1;
+    }
+    if (norm_cnt > 0 && ith == 0) {
+        const_cast<llama_pm_control_projector &>(control_projector).last_norm.store(
+                (float) (norm_sum / (double) norm_cnt), std::memory_order_relaxed);
     }
 }
 
@@ -714,6 +1639,7 @@ void llama_position_memory::apply_layer_residual(
     }
 
     const auto & lr = it->second;
+    const int32_t stride = retrieve_pack_stride();
     const float inv_sqrt_d = 1.0f / std::sqrt((float) hidden_dim);
     const float inv_sqrt_g = 1.0f / std::sqrt((float) lr.gate_dim);
 
@@ -730,7 +1656,7 @@ void llama_position_memory::apply_layer_residual(
             std::memcpy(dst, h_row, (size_t) hidden_dim * sizeof(float));
             continue;
         }
-        const float * v_row = retrieved + (size_t) t * (size_t) value_dim;
+        const float * v_row = retrieved + (size_t) t * (size_t) stride;
 
         rms_norm_vec(h_row, hn.data(), hidden_dim, kPyTorchF32Eps);
         linear_f32(lr.gate_w.data(), nullptr, hn.data(), ctx_g.data(), lr.gate_dim, hidden_dim);
@@ -760,61 +1686,241 @@ void llama_position_memory::apply_layer_kv(
         int32_t il,
         const float * hidden,
         const float * retrieved,
+        const float * query_hidden,
         const int32_t * meta,
         int64_t n_tokens,
         int ith,
         int nth,
         float * out_kv_edit) const {
-    const int32_t kv_dim = 2 * kv_heads * head_dim;
+    const int32_t half_kv = kv_heads * head_dim;
+    const int32_t kv_dim  = 2 * half_kv;
     const int64_t t0 = (n_tokens * ith) / nth;
     const int64_t t1 = (n_tokens * (ith + 1)) / nth;
     if (t0 >= t1) {
         return;
     }
-    const auto it = layer_readers.find(il);
-    if (!enabled.load(std::memory_order_relaxed) || it == layer_readers.end() || !it->second.is_kv) {
+    const auto it_r  = layer_readers.find(il);
+    const bool has_r = (it_r != layer_readers.end() && it_r->second.is_kv);
+    const auto it_e  = kv_editor.layers.find(il);
+    const bool has_e = (kv_editor.active && it_e != kv_editor.layers.end());
+
+    if (!enabled.load(std::memory_order_relaxed) || (!has_r && !has_e)) {
         std::fill(out_kv_edit + (size_t) t0 * (size_t) kv_dim,
                   out_kv_edit + (size_t) t1 * (size_t) kv_dim, 0.0f);
         return;
     }
 
-    const auto & lr = it->second;
-    const float inv_sqrt_d = 1.0f / std::sqrt((float) hidden_dim);
-    const float inv_sqrt_g = 1.0f / std::sqrt((float) lr.gate_dim);
+    const int32_t stride = retrieve_pack_stride();
+    std::vector<float> hn((size_t) hidden_dim), v_bound((size_t) value_dim), proj((size_t) kv_dim);
+    std::vector<float> ctx_g, mem_g;
+    if (has_r) {
+        ctx_g.resize((size_t) it_r->second.gate_dim);
+        mem_g.resize((size_t) it_r->second.gate_dim);
+    }
 
-    std::vector<float> hn((size_t) hidden_dim);
-    std::vector<float> ctx_g((size_t) lr.gate_dim);
-    std::vector<float> mem_g((size_t) lr.gate_dim);
-    std::vector<float> v_bound((size_t) value_dim);
-    std::vector<float> proj((size_t) kv_dim);
+    const int32_t k_rich  = rich_slot_count();
+    const int32_t ctx_dim = has_e ? kv_editor.context_dim : 0;
+    std::vector<float> qh_norm((size_t) (has_e ? hidden_dim : 0));
+    std::vector<float> q_base((size_t) ctx_dim), sb((size_t) (has_e ? value_dim : 0));
+    std::vector<float> k_s((size_t) k_rich * (size_t) ctx_dim), v_s((size_t) k_rich * (size_t) ctx_dim);
+    std::vector<float> ctx((size_t) ctx_dim), ed_kv((size_t) (has_e ? kv_dim : 0));
+    double ed_norm_sum = 0.0;
+    int64_t ed_norm_cnt = 0;
 
     for (int64_t t = t0; t < t1; ++t) {
         float * dst = out_kv_edit + (size_t) t * (size_t) kv_dim;
+        std::fill(dst, dst + kv_dim, 0.0f);
         if (!meta[4 * t + 1]) {
-            std::fill(dst, dst + kv_dim, 0.0f);
             continue;
         }
-        const float * h_row = hidden    + (size_t) t * (size_t) hidden_dim;
-        const float * v_row = retrieved + (size_t) t * (size_t) value_dim;
+        const float * pack = retrieved + (size_t) t * (size_t) stride;
+        if (has_r) {
+            const auto & lr = it_r->second;
+            const float inv_sqrt_d = 1.0f / std::sqrt((float) hidden_dim);
+            const float inv_sqrt_g = 1.0f / std::sqrt((float) lr.gate_dim);
+            const float * h_row = hidden + (size_t) t * (size_t) hidden_dim;
+            rms_norm_vec(h_row, hn.data(), hidden_dim, kPyTorchF32Eps);
+            linear_f32(lr.gate_w.data(), nullptr, hn.data(), ctx_g.data(), lr.gate_dim, hidden_dim);
+            for (int32_t g = 0; g < lr.gate_dim; ++g) ctx_g[(size_t) g] *= inv_sqrt_d;
+            soft_rms_bound_vec(pack, v_bound.data(), value_dim);
+            linear_f32(lr.memory_gate_w.data(), nullptr, v_bound.data(), mem_g.data(), lr.gate_dim, value_dim);
+            double wg = 0.0;
+            for (int32_t g = 0; g < lr.gate_dim; ++g) {
+                wg += (double) ctx_g[(size_t) g] * (2.0 * (double) sigmoid_f32(mem_g[(size_t) g]));
+            }
+            const float weight = std::tanh((float) wg * inv_sqrt_g);
+            linear_f32(lr.proj_w.data(), nullptr, v_bound.data(), proj.data(), kv_dim, value_dim);
+            for (int32_t d = 0; d < kv_dim; ++d) dst[d] = weight * proj[(size_t) d];
+        }
+        if (has_e) {
+            const auto & kl = it_e->second;
+            const float gk = kv_editor.max_gate_scale * std::tanh(kl.kv_gate_k);
+            const float gv = kv_editor.max_gate_scale * std::tanh(kl.kv_gate_v);
+            if (gk != 0.0f || gv != 0.0f) {
+                const float * slots  = pack + (size_t) value_dim;
+                const float * scores = pack + (size_t) value_dim * (size_t) (1 + k_rich);
+                const float * qh_row = (query_hidden ? query_hidden : hidden) + (size_t) t * (size_t) hidden_dim;
+                rms_norm_zero_safe_vec(qh_row, qh_norm.data(), hidden_dim, 1e-6f);
+                linear_f32(kv_editor.q_proj_w.data(), nullptr, qh_norm.data(), q_base.data(), ctx_dim, hidden_dim);
+                for (int32_t k = 0; k < k_rich; ++k) {
+                    soft_rms_bound_vec(slots + (size_t) k * (size_t) value_dim, sb.data(), value_dim);
+                    linear_f32(kv_editor.k_proj_w.data(), nullptr, sb.data(), k_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
+                    linear_f32(kv_editor.v_proj_w.data(), nullptr, sb.data(), v_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
+                }
+                cross_attend_rich_slots_single(
+                        q_base.data(), k_s.data(), v_s.data(), scores,
+                        kl.slot_attn_logits.data(), kv_editor.max_slots, kv_editor.score_scale,
+                        k_rich, ctx_dim, ctx.data());
+                linear_f32(kl.kv_proj_w.data(), nullptr, ctx.data(), ed_kv.data(), kv_dim, ctx_dim);
+                double sq_k = 0.0, sq_v = 0.0;
+                for (int32_t d = 0; d < half_kv; ++d) {
+                    const float dk = ed_kv[(size_t) d] * gk;
+                    const float dv = ed_kv[(size_t) (half_kv + d)] * gv;
+                    dst[d]           += dk;
+                    dst[half_kv + d] += dv;
+                    sq_k += (double) dk * (double) dk;
+                    sq_v += (double) dv * (double) dv;
+                }
+                ed_norm_sum += std::sqrt(sq_k) + std::sqrt(sq_v);
+                ed_norm_cnt += 1;
+            }
+        }
+    }
+    if (ed_norm_cnt > 0 && ith == 0) {
+        const_cast<llama_pm_kv_editor &>(kv_editor).last_delta_norm.store(
+                (float) (ed_norm_sum / (double) (ed_norm_cnt * std::max(1, kv_heads))), std::memory_order_relaxed);
+    }
+}
 
-        rms_norm_vec(h_row, hn.data(), hidden_dim, kPyTorchF32Eps);
-        linear_f32(lr.gate_w.data(), nullptr, hn.data(), ctx_g.data(), lr.gate_dim, hidden_dim);
-        for (int32_t g = 0; g < lr.gate_dim; ++g) {
-            ctx_g[g] *= inv_sqrt_d;
+void llama_position_memory::apply_kv_prefix(
+        int32_t il,
+        float scale,
+        const float * attn_out,
+        const float * q_rot,
+        int32_t n_head_q,
+        const float * retrieved,
+        const float * query_hidden,
+        const int32_t * meta,
+        int64_t n_tokens,
+        int ith,
+        int nth,
+        float * out_attn) const {
+    const int32_t row_dim = n_head_q * head_dim;
+    const int64_t t0 = (n_tokens * ith) / nth;
+    const int64_t t1 = (n_tokens * (ith + 1)) / nth;
+    if (t0 >= t1) {
+        return;
+    }
+    const auto it = kv_editor.layers.find(il);
+    if (!enabled.load(std::memory_order_relaxed) || !kv_editor.active || kv_editor.num_kv_prefix_tokens <= 0 ||
+        it == kv_editor.layers.end() || !it->second.has_prefix) {
+        std::memcpy(out_attn + (size_t) t0 * (size_t) row_dim,
+                    attn_out + (size_t) t0 * (size_t) row_dim,
+                    (size_t) (t1 - t0) * (size_t) row_dim * sizeof(float));
+        return;
+    }
+
+    const auto & kl = it->second;
+    const float pgk = kv_editor.max_gate_scale * std::tanh(kl.prefix_gate_k);
+    const float pgv = kv_editor.max_gate_scale * std::tanh(kl.prefix_gate_v);
+    if (pgv == 0.0f) {
+        std::memcpy(out_attn + (size_t) t0 * (size_t) row_dim,
+                    attn_out + (size_t) t0 * (size_t) row_dim,
+                    (size_t) (t1 - t0) * (size_t) row_dim * sizeof(float));
+        return;
+    }
+
+    const int32_t M       = kv_editor.num_kv_prefix_tokens;
+    const int32_t Hkv     = kv_editor.num_kv_heads;
+    const int32_t hd      = kv_editor.head_dim;
+    const int32_t groups  = std::max(1, n_head_q / std::max(1, Hkv));
+    const int32_t half_kv = Hkv * hd;
+    const int32_t kv_dim  = 2 * half_kv;
+    const int32_t stride  = retrieve_pack_stride();
+    const int32_t k_rich  = rich_slot_count();
+    const int32_t ctx_dim = kv_editor.context_dim;
+
+    std::vector<float> qh_norm((size_t) hidden_dim), q_base((size_t) ctx_dim), q_pref_m((size_t) ctx_dim);
+    std::vector<float> sb((size_t) value_dim), k_s((size_t) k_rich * (size_t) ctx_dim), v_s((size_t) k_rich * (size_t) ctx_dim);
+    std::vector<float> p_ctx((size_t) ctx_dim), raw_pkv((size_t) kv_dim);
+    std::vector<float> pk_all((size_t) M * (size_t) half_kv), pv_all((size_t) M * (size_t) half_kv);
+    std::vector<float> logits((size_t) M), weights((size_t) M);
+
+    double pref_norm_sum = 0.0;
+    int64_t pref_norm_cnt = 0;
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const float * ao_row = attn_out + (size_t) t * (size_t) row_dim;
+        float * dst = out_attn + (size_t) t * (size_t) row_dim;
+        std::memcpy(dst, ao_row, (size_t) row_dim * sizeof(float));
+        if (!meta[4 * t + 1]) {
+            continue;
+        }
+        const float * pack   = retrieved + (size_t) t * (size_t) stride;
+        const float * slots  = pack + (size_t) value_dim;
+        const float * scores = pack + (size_t) value_dim * (size_t) (1 + k_rich);
+        const float * qh_row = query_hidden + (size_t) t * (size_t) hidden_dim;
+
+        rms_norm_zero_safe_vec(qh_row, qh_norm.data(), hidden_dim, 1e-6f);
+        linear_f32(kv_editor.q_proj_w.data(), nullptr, qh_norm.data(), q_base.data(), ctx_dim, hidden_dim);
+        for (int32_t k = 0; k < k_rich; ++k) {
+            soft_rms_bound_vec(slots + (size_t) k * (size_t) value_dim, sb.data(), value_dim);
+            linear_f32(kv_editor.k_proj_w.data(), nullptr, sb.data(), k_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
+            linear_f32(kv_editor.v_proj_w.data(), nullptr, sb.data(), v_s.data() + (size_t) k * (size_t) ctx_dim, ctx_dim, value_dim);
         }
 
-        soft_rms_bound_vec(v_row, v_bound.data(), value_dim);
-        linear_f32(lr.memory_gate_w.data(), nullptr, v_bound.data(), mem_g.data(), lr.gate_dim, value_dim);
-        double wg = 0.0;
-        for (int32_t g = 0; g < lr.gate_dim; ++g) {
-            wg += (double) ctx_g[g] * (2.0 * (double) sigmoid_f32(mem_g[g]));
+        // Project M prefix KV pairs for token t
+        double sq_p = 0.0;
+        for (int32_t m = 0; m < M; ++m) {
+            const float * pq = kv_editor.prefix_queries.data() + (size_t) m * (size_t) ctx_dim;
+            for (int32_t d = 0; d < ctx_dim; ++d) q_pref_m[(size_t) d] = q_base[(size_t) d] + pq[d];
+            const float * p_prior = kl.prefix_slot_attn_logits.data() + (size_t) m * (size_t) kv_editor.max_slots;
+            cross_attend_rich_slots_single(
+                    q_pref_m.data(), k_s.data(), v_s.data(), scores,
+                    p_prior, kv_editor.max_slots, kv_editor.score_scale,
+                    k_rich, ctx_dim, p_ctx.data());
+            linear_f32(kl.prefix_kv_proj_w.data(), nullptr, p_ctx.data(), raw_pkv.data(), kv_dim, ctx_dim);
+            float * pk_m = pk_all.data() + (size_t) m * (size_t) half_kv;
+            float * pv_m = pv_all.data() + (size_t) m * (size_t) half_kv;
+            for (int32_t d = 0; d < half_kv; ++d) {
+                pk_m[d] = raw_pkv[(size_t) d] * pgk;
+                pv_m[d] = raw_pkv[(size_t) (half_kv + d)] * pgv;
+                sq_p += (double) pk_m[d] * (double) pk_m[d] + (double) pv_m[d] * (double) pv_m[d];
+            }
         }
-        const float weight = std::tanh((float) wg * inv_sqrt_g);
+        pref_norm_sum += std::sqrt(sq_p);
+        pref_norm_cnt += 1;
 
-        linear_f32(lr.proj_w.data(), nullptr, v_bound.data(), proj.data(), kv_dim, value_dim);
-        for (int32_t d = 0; d < kv_dim; ++d) {
-            dst[d] = weight * proj[d];
+        // Exact GQA attention over the M direct KB KV prefix entries (matching PositionMemoryKVEditor.attend_prefix)
+        const float * q_row = q_rot + (size_t) t * (size_t) row_dim;
+        for (int32_t hq = 0; hq < n_head_q; ++hq) {
+            const int32_t hkv = hq / groups;
+            const float * q_h = q_row + (size_t) hq * (size_t) hd;
+            float max_l = -1e30f;
+            for (int32_t m = 0; m < M; ++m) {
+                const float * pk_h = pk_all.data() + (size_t) m * (size_t) half_kv + (size_t) hkv * (size_t) hd;
+                const float lg = dot_f32(q_h, pk_h, hd) * scale;
+                logits[(size_t) m] = lg;
+                max_l = std::max(max_l, lg);
+            }
+            double esum = 0.0;
+            for (int32_t m = 0; m < M; ++m) {
+                weights[(size_t) m] = std::exp(logits[(size_t) m] - max_l);
+                esum += (double) weights[(size_t) m];
+            }
+            float * dst_h = dst + (size_t) hq * (size_t) hd;
+            for (int32_t m = 0; m < M; ++m) {
+                const float wm = (float) ((double) weights[(size_t) m] / std::max(esum, 1e-12));
+                const float * pv_h = pv_all.data() + (size_t) m * (size_t) half_kv + (size_t) hkv * (size_t) hd;
+                for (int32_t d = 0; d < hd; ++d) {
+                    dst_h[d] += wm * pv_h[d];
+                }
+            }
         }
+    }
+    if (pref_norm_cnt > 0 && ith == 0) {
+        const_cast<llama_pm_kv_editor &>(kv_editor).last_prefix_norm.store(
+                (float) (pref_norm_sum / (double) (pref_norm_cnt * std::max(1, M * Hkv))), std::memory_order_relaxed);
     }
 }
 
@@ -1011,10 +2117,15 @@ void llama_position_memory::apply_memory_token_reads(
         const std::string seq_scope = seq_state ? seq_state->get_scope(seq_id) : std::string();
         const std::string & eff_scope = seq_scope.empty() ? scope : seq_scope;
         std::vector<uint8_t> allowed_scopes;
-        const bool has_scope_filter = resolve_scope_mask(eff_scope, allowed_scopes);
+        const bool has_scope_filter = !lattice.active && resolve_scope_mask(eff_scope, allowed_scopes);
+        std::vector<std::string> req_scope_names;
+        const bool has_lattice_scopes = lattice.active && parse_scope_names(eff_scope, req_scope_names);
         // Post-final_norm h_final lives in a different space than query_layer MatchVerifier;
-        // pass nullptr for hidden so lookup uses cosine-threshold matching (exact 4-engine parity).
-        lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit, has_scope_filter ? &allowed_scopes : nullptr);
+        // pass nullptr for hidden so lookup uses cosine-threshold / lattice matching (exact 4-engine parity).
+        lookup_single(
+                q_norm.data(), nullptr, retrieved.data(), &hit,
+                has_scope_filter ? &allowed_scopes : nullptr,
+                has_lattice_scopes ? &req_scope_names : nullptr);
         if (!hit) {
             // Only burn consecutive_reads / total_reads when hit_mask is True; reset consecutive_reads on miss.
             if (seq_state) {
@@ -1078,6 +2189,16 @@ void llama_position_memory::fill_info(llama_position_memory_info * out) const {
     copy_cstr(out->scope,            sizeof(out->scope),            scope);
     copy_cstr(out->decoder_identity, sizeof(out->decoder_identity), decoder_identity);
     copy_cstr(out->cache_identity,   sizeof(out->cache_identity),   cache_identity);
+    out->lattice_memory_active        = lattice.active;
+    out->lattice_num_queries          = lattice.active ? lattice.num_queries : 0;
+    out->kv_editor_active             = kv_editor.active;
+    out->kv_prefix_tokens             = kv_editor.active ? kv_editor.num_kv_prefix_tokens : 0;
+    out->kv_editor_gate_scale         = kv_editor.gate_scale();
+    out->kv_editor_delta_norm         = kv_editor.last_delta_norm.load(std::memory_order_relaxed);
+    out->kv_editor_prefix_norm        = kv_editor.last_prefix_norm.load(std::memory_order_relaxed);
+    out->control_projector_active     = control_projector.active;
+    out->control_projector_gate_scale = control_projector.gate_scale();
+    out->control_projector_norm       = control_projector.last_norm.load(std::memory_order_relaxed);
 }
 
 //
@@ -1099,7 +2220,7 @@ void llama_pm_custom_retrieve(struct ggml_tensor * dst, int ith, int nth, void *
 
 void llama_pm_custom_encode_z(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto * ctx = static_cast<llama_pm_op_ctx *>(userdata);
-    const ggml_tensor * retrieved = dst->src[0]; // F32 [value_dim, n_tokens]
+    const ggml_tensor * retrieved = dst->src[0]; // F32 [pack_stride, n_tokens]
     ctx->pm->encode_ffn_context(
             static_cast<const float *>(retrieved->data),
             retrieved->ne[1],
@@ -1107,10 +2228,27 @@ void llama_pm_custom_encode_z(struct ggml_tensor * dst, int ith, int nth, void *
             static_cast<float *>(dst->data));
 }
 
+void llama_pm_custom_layer_control(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    auto * ctx = static_cast<llama_pm_op_ctx *>(userdata);
+    const ggml_tensor * hidden       = dst->src[0]; // F32 [hidden_dim, n_tokens]
+    const ggml_tensor * retrieved    = dst->src[1]; // F32 [pack_stride, n_tokens]
+    const ggml_tensor * query_hidden = dst->src[2]; // F32 [hidden_dim, n_tokens]
+    const ggml_tensor * meta         = dst->src[3]; // I32 [4, n_tokens]
+    ctx->pm->apply_layer_control(
+            ctx->il,
+            static_cast<const float *>(hidden->data),
+            static_cast<const float *>(retrieved->data),
+            static_cast<const float *>(query_hidden->data),
+            static_cast<const int32_t *>(meta->data),
+            hidden->ne[1],
+            ith, nth,
+            static_cast<float *>(dst->data));
+}
+
 void llama_pm_custom_layer_residual(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto * ctx = static_cast<llama_pm_op_ctx *>(userdata);
     const ggml_tensor * hidden    = dst->src[0]; // F32 [hidden_dim, n_tokens]
-    const ggml_tensor * retrieved = dst->src[1]; // F32 [value_dim, n_tokens]
+    const ggml_tensor * retrieved = dst->src[1]; // F32 [pack_stride, n_tokens]
     const ggml_tensor * meta      = dst->src[2]; // I32 [4, n_tokens]
     ctx->pm->apply_layer_residual(
             ctx->il,
@@ -1124,15 +2262,39 @@ void llama_pm_custom_layer_residual(struct ggml_tensor * dst, int ith, int nth, 
 
 void llama_pm_custom_layer_kv(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto * ctx = static_cast<llama_pm_op_ctx *>(userdata);
-    const ggml_tensor * hidden    = dst->src[0]; // F32 [hidden_dim, n_tokens]
-    const ggml_tensor * retrieved = dst->src[1]; // F32 [value_dim, n_tokens]
-    const ggml_tensor * meta      = dst->src[2]; // I32 [4, n_tokens]
+    const ggml_tensor * hidden       = dst->src[0]; // F32 [hidden_dim, n_tokens]
+    const ggml_tensor * retrieved    = dst->src[1]; // F32 [pack_stride, n_tokens]
+    const ggml_tensor * query_hidden = dst->src[2]; // F32 [hidden_dim, n_tokens]
+    const ggml_tensor * meta         = dst->src[3]; // I32 [4, n_tokens]
     ctx->pm->apply_layer_kv(
             ctx->il,
             static_cast<const float *>(hidden->data),
             static_cast<const float *>(retrieved->data),
+            static_cast<const float *>(query_hidden->data),
             static_cast<const int32_t *>(meta->data),
             hidden->ne[1],
+            ith, nth,
+            static_cast<float *>(dst->data));
+}
+
+void llama_pm_custom_kv_prefix(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    auto * ctx = static_cast<llama_pm_op_ctx *>(userdata);
+    const ggml_tensor * attn_out     = dst->src[0]; // F32 [n_head_q * head_dim, n_tokens]
+    const ggml_tensor * q_rot        = dst->src[1]; // F32 [head_dim, n_head_q, n_tokens]
+    const ggml_tensor * retrieved    = dst->src[2]; // F32 [pack_stride, n_tokens]
+    const ggml_tensor * query_hidden = dst->src[3]; // F32 [hidden_dim, n_tokens]
+    const ggml_tensor * meta         = dst->src[4]; // I32 [4, n_tokens]
+    const int32_t n_head_q = (int32_t) (attn_out->ne[0] / std::max<int64_t>(1, ctx->pm->head_dim));
+    ctx->pm->apply_kv_prefix(
+            ctx->il,
+            ctx->scale,
+            static_cast<const float *>(attn_out->data),
+            static_cast<const float *>(q_rot->data),
+            n_head_q,
+            static_cast<const float *>(retrieved->data),
+            static_cast<const float *>(query_hidden->data),
+            static_cast<const int32_t *>(meta->data),
+            attn_out->ne[1],
             ith, nth,
             static_cast<float *>(dst->data));
 }
@@ -1374,8 +2536,177 @@ static void llama_position_memory_load_impl(
         pm.layer_readers[il] = std::move(lr);
     }
 
-    // KB tensors (embedded in GGUF or external kb.bin)
-    if (tensors.count("kb.keys") && tensors.count("kb.values")) {
+    // KB backend: Shared Graded Lattice Memory v4.6 OR legacy flat cosine KB (embedded GGUF / kb.bin)
+    const std::string pm_backend = get_str("posmem.backend", "sqlite");
+    if (pm_backend == "lattice" || tensors.count("lattice.level_logits")) {
+        auto & lat = pm.lattice;
+        lat.active               = true;
+        lat.key_dim              = get_i32("posmem.lattice.key_dim", pm.key_dim);
+        lat.value_dim            = get_i32("posmem.lattice.value_dim", pm.value_dim);
+        lat.simplex_dim          = get_i32("posmem.lattice.simplex_dim", 16);
+        lat.num_paths            = get_i32("posmem.lattice.num_paths", 8);
+        lat.num_levels           = get_i32("posmem.lattice.num_levels", 0);
+        lat.router_hidden_dim    = get_i32("posmem.lattice.router_hidden_dim", 0);
+        lat.router_num_layers    = get_i32("posmem.lattice.router_num_layers", 1);
+        lat.scratchpad_dim       = get_i32("posmem.lattice.scratchpad_dim", 0);
+        lat.num_node_facets      = get_i32("posmem.lattice.num_node_facets", 0);
+        lat.facet_rank           = get_i32("posmem.lattice.facet_rank", 0);
+        lat.num_queries          = std::max(1, get_i32("posmem.lattice.num_queries", 1));
+        lat.step_top_k           = get_i32("posmem.lattice.step_top_k", 2);
+        lat.alpha                = get_f32("posmem.lattice.alpha", 0.05f);
+        lat.router_temp          = get_f32("posmem.lattice.router_temp", 0.5f);
+        lat.nav_logit_bound      = get_f32("posmem.lattice.nav_logit_bound", 3.0f);
+        lat.early_exit_threshold = get_f32("posmem.lattice.early_exit_threshold", 0.0f);
+        lat.min_hit_confidence   = get_f32("posmem.lattice.min_hit_confidence", 1e-4f);
+        if (pm.value_dim <= 0) pm.value_dim = lat.value_dim;
+        {
+            const int kid = gguf_find_key(g, "posmem.lattice.num_records");
+            pm.kb_records = (kid >= 0) ? (gguf_get_kv_type(g, kid) == GGUF_TYPE_INT64 ? gguf_get_val_i64(g, kid) : (int64_t) get_i32("posmem.lattice.num_records", 0)) : 0;
+        }
+        auto read_i32_arr = [&](const char * k, std::vector<int32_t> & out) {
+            out.clear();
+            const int kid = gguf_find_key(g, k);
+            if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_ARRAY) {
+                const size_t n = gguf_get_arr_n(g, kid);
+                const auto * arr = static_cast<const int32_t *>(gguf_get_arr_data(g, kid));
+                out.assign(arr, arr + n);
+            }
+        };
+        std::vector<int32_t> table_sizes_i32;
+        read_i32_arr("posmem.lattice.dyadic_depths", lat.dyadic_depths);
+        read_i32_arr("posmem.lattice.level_value_dims", lat.level_value_dims);
+        read_i32_arr("posmem.lattice.table_sizes", table_sizes_i32);
+        lat.num_levels = (int32_t) lat.dyadic_depths.size();
+        if ((int32_t) lat.level_value_dims.size() != lat.num_levels) {
+            lat.level_value_dims.assign((size_t) lat.num_levels, lat.value_dim);
+        }
+
+        const std::string dt_str = get_str("posmem.lattice.dtype", "float32");
+        const llama_pm_lattice_dtype lat_dt =
+                (dt_str == "int4") ? LLAMA_PM_LATTICE_I4 :
+                (dt_str == "int8") ? LLAMA_PM_LATTICE_I8 : LLAMA_PM_LATTICE_F32;
+
+        // Level scales
+        std::vector<float> lvl_logits;
+        load_req("lattice.level_logits", lvl_logits);
+        lat.level_scales.resize((size_t) lat.num_levels, 1.0f);
+        for (int32_t i = 0; i < lat.num_levels && i < (int32_t) lvl_logits.size(); ++i) {
+            lat.level_scales[(size_t) i] = 1.0f + 0.5f * std::tanh(lvl_logits[(size_t) i]);
+        }
+
+        // Router weights
+        load_req("lattice.router.norm.weight", lat.router_norm_w);
+        load_req("lattice.router.norm.bias",   lat.router_norm_b);
+        ggml_tensor * t_fc1 = load_req("lattice.router.fc1.weight", lat.router_fc1_w);
+        if (lat.router_hidden_dim <= 0) lat.router_hidden_dim = (int32_t) t_fc1->ne[1];
+        load_req("lattice.router.fc1.bias", lat.router_fc1_b);
+        lat.router_res_blocks.clear();
+        for (int32_t bi = 0; ; ++bi) {
+            const std::string pfx = "lattice.router.res_blocks." + std::to_string(bi) + ".";
+            if (!tensors.count(pfx + "norm.weight")) break;
+            llama_pm_lattice_resblock blk;
+            load_req(pfx + "norm.weight", blk.norm_w);
+            load_req(pfx + "norm.bias",   blk.norm_b);
+            load_req(pfx + "up.weight",   blk.up_w);
+            load_req(pfx + "up.bias",     blk.up_b);
+            load_req(pfx + "down.weight", blk.down_w);
+            load_req(pfx + "down.bias",   blk.down_b);
+            lat.router_res_blocks.push_back(std::move(blk));
+        }
+        load_req("lattice.router.out_norm.weight", lat.router_out_norm_w);
+        load_req("lattice.router.out_norm.bias",   lat.router_out_norm_b);
+        load_req("lattice.router.fc2.weight",      lat.router_fc2_w);
+        load_req("lattice.router.fc2.bias",        lat.router_fc2_b);
+        load_opt("lattice.router.pos_to_step.weight", lat.pos_to_step_w);
+        load_opt("lattice.router.nav_to_step.weight", lat.nav_to_step_w);
+        load_opt("lattice.router.nav_level_logits",   lat.nav_level_logits);
+
+        // Optional MultiQueryLatticeProjector
+        load_opt("lattice.mq.proj.weight", lat.mq_proj_w);
+
+        // Walker weights
+        lat.level_read_projs_w.assign((size_t) lat.num_levels, {});
+        for (int32_t lvl = 0; lvl < lat.num_levels; ++lvl) {
+            load_opt("lattice.walker.level_read_projs." + std::to_string(lvl) + ".weight", lat.level_read_projs_w[(size_t) lvl]);
+        }
+        ggml_tensor * t_le = load_req("lattice.walker.level_emb", lat.level_emb);
+        if (lat.scratchpad_dim <= 0) lat.scratchpad_dim = (int32_t) t_le->ne[0];
+        load_req("lattice.walker.q_proj.weight",    lat.q_proj_w);
+        load_req("lattice.walker.film_proj.weight", lat.film_proj_w);
+        if (tensors.count("lattice.walker.facet_router.weight")) {
+            ggml_tensor * t_fr = load_req("lattice.walker.facet_router.weight", lat.facet_router_w);
+            ggml_tensor * t_fd = load_req("lattice.walker.facet_down.weight",   lat.facet_down_w);
+            load_req("lattice.walker.facet_up.weight", lat.facet_up_w);
+            lat.num_node_facets = (int32_t) t_fr->ne[1];
+            lat.facet_rank      = (int32_t) (t_fd->ne[1] / std::max(1, lat.num_node_facets));
+        }
+        load_req("lattice.walker.val_to_scratch.weight", lat.val_to_scratch_w);
+        ggml_tensor * t_sgu = load_req("lattice.walker.s_gate_up.weight", lat.s_gate_up_w);
+        lat.ffn_h_s = (int32_t) (t_sgu->ne[1] / 2);
+        load_req("lattice.walker.s_down.weight",         lat.s_down_w);
+        load_req("lattice.walker.scratch_level_logits",  lat.scratch_level_logits);
+        load_req("lattice.walker.path_q.weight",         lat.path_q_w);
+        load_req("lattice.walker.path_k.weight",         lat.path_k_w);
+        load_req("lattice.walker.path_v.weight",         lat.path_v_w);
+        load_req("lattice.walker.path_out.weight",       lat.path_out_w);
+        load_req("lattice.walker.val_to_target.weight",  lat.val_to_target_w);
+        load_req("lattice.walker.target_to_ctx.weight",  lat.target_to_ctx_w);
+        ggml_tensor * t_tgu = load_req("lattice.walker.t_gate_up.weight", lat.t_gate_up_w);
+        lat.ffn_h_v = (int32_t) (t_tgu->ne[1] / 2);
+        load_req("lattice.walker.t_down.weight",         lat.t_down_w);
+        load_req("lattice.walker.target_level_logits",   lat.target_level_logits);
+        load_req("lattice.walker.depth_gate_proj.weight", lat.depth_gate_proj_w);
+        load_req("lattice.walker.erase_proj.weight",      lat.erase_proj_w);
+        load_req("lattice.walker.halt_proj.weight",       lat.halt_proj_w);
+
+        auto load_lattice_bank = [&](const std::string & pfx, llama_pm_lattice_bank & bank) {
+            bank.levels.resize((size_t) lat.num_levels);
+            for (int32_t lvl = 0; lvl < lat.num_levels; ++lvl) {
+                auto & ld = bank.levels[(size_t) lvl];
+                ld.depth      = lat.dyadic_depths[(size_t) lvl];
+                ld.value_dim  = lat.level_value_dims[(size_t) lvl];
+                ld.packed_dim = (lat_dt == LLAMA_PM_LATTICE_I4) ? ((ld.value_dim + 1) / 2) : ld.value_dim;
+                ld.table_size = (lvl < (int32_t) table_sizes_i32.size()) ? (int64_t) table_sizes_i32[(size_t) lvl] : 0;
+                ld.dtype      = lat_dt;
+
+                const std::string lpfx = pfx + ".lvl." + std::to_string(lvl) + ".";
+                auto it_idx = tensors.find(lpfx + "indices");
+                if (it_idx == tensors.end()) {
+                    continue;
+                }
+                std::vector<int32_t> idx32;
+                read_gguf_tensor_i32(g, gfile, it_idx->second, idx32);
+                ld.indices.resize(idx32.size());
+                for (size_t i = 0; i < idx32.size(); ++i) ld.indices[i] = (int64_t) idx32[i];
+                load_req(lpfx + "masses", ld.masses);
+                if (lat_dt == LLAMA_PM_LATTICE_F32) {
+                    load_req(lpfx + "val_f32", ld.val_f32);
+                } else {
+                    auto it_vb = tensors.find(lpfx + "val_bytes");
+                    if (it_vb == tensors.end()) {
+                        throw std::runtime_error("Missing lattice tensor: " + lpfx + "val_bytes");
+                    }
+                    read_gguf_tensor_u8(g, gfile, it_vb->second, ld.val_bytes);
+                    load_req(lpfx + "val_scales", ld.val_scales);
+                }
+            }
+        };
+
+        load_lattice_bank("lattice.main", lat.main_bank);
+        {
+            const int kid = gguf_find_key(g, "posmem.lattice.scope_bank_names");
+            if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_ARRAY && gguf_get_arr_type(g, kid) == GGUF_TYPE_STRING) {
+                const size_t n = gguf_get_arr_n(g, kid);
+                for (size_t i = 0; i < n; ++i) {
+                    const std::string sc_name = gguf_get_arr_str(g, kid, i);
+                    llama_pm_lattice_bank sb;
+                    load_lattice_bank("lattice.scope." + std::to_string(i), sb);
+                    lat.scope_banks[sc_name] = std::move(sb);
+                }
+            }
+        }
+        lat.finalize();
+    } else if (tensors.count("kb.keys") && tensors.count("kb.values")) {
         ggml_tensor * tk = load_req("kb.keys", pm.bank_keys);
         ggml_tensor * tv = load_req("kb.values", pm.bank_values);
         pm.kb_records = tk->ne[1];
@@ -1396,7 +2727,107 @@ static void llama_position_memory_load_impl(
         const fs::path kb_bin_path = dir_path / "kb.bin";
         if (!load_external_kb_bin(kb_bin_path.string(), pm)) {
             fclose(fp);
-            throw std::runtime_error("Position-Memory GGUF has no embedded kb.keys/kb.values and no kb.bin found at " + kb_bin_path.string());
+            throw std::runtime_error("Position-Memory GGUF has no lattice tables, no kb.keys/kb.values, and no kb.bin found at " + kb_bin_path.string());
+        }
+    }
+
+    // Optional PositionMemoryKVEditor (Channel 2)
+    if (get_bool("posmem.has_kv_editor", false) && tensors.count("kv_editor.q_proj.weight")) {
+        auto & ke = pm.kv_editor;
+        ke.active               = true;
+        ke.hidden_dim           = pm.hidden_dim;
+        ke.value_dim            = pm.value_dim;
+        ke.num_kv_heads         = pm.kv_heads;
+        ke.head_dim             = pm.head_dim;
+        ke.context_dim          = get_i32("posmem.kv_editor.context_dim", 0);
+        ke.num_kv_prefix_tokens = get_i32("posmem.kv_editor.num_kv_prefix_tokens", 0);
+        ke.max_slots            = get_i32("posmem.kv_editor.max_slots", 128);
+        ke.max_gate_scale       = get_f32("posmem.kv_editor.max_gate_scale", 0.25f);
+        ggml_tensor * t_kq = load_req("kv_editor.q_proj.weight", ke.q_proj_w);
+        if (ke.context_dim <= 0) ke.context_dim = (int32_t) t_kq->ne[1];
+        load_req("kv_editor.k_proj.weight", ke.k_proj_w);
+        load_req("kv_editor.v_proj.weight", ke.v_proj_w);
+        std::vector<float> sc_v, slot_logits_all, gk_all, gv_all, pslot_all, pgk_all, pgv_all;
+        load_req("kv_editor.score_scale", sc_v);
+        ke.score_scale = sc_v.empty() ? 1.0f : sc_v[0];
+        load_req("kv_editor.slot_attn_logits", slot_logits_all);
+        load_req("kv_editor.kv_gate_k", gk_all);
+        load_req("kv_editor.kv_gate_v", gv_all);
+        const bool has_pref = (ke.num_kv_prefix_tokens > 0) && tensors.count("kv_editor.prefix_queries");
+        if (has_pref) {
+            load_req("kv_editor.prefix_queries", ke.prefix_queries);
+            load_req("kv_editor.prefix_slot_attn_logits", pslot_all);
+            load_req("kv_editor.prefix_gate_k", pgk_all);
+            load_req("kv_editor.prefix_gate_v", pgv_all);
+        }
+        std::vector<int32_t> target_layers;
+        {
+            const int kid = gguf_find_key(g, "posmem.kv_editor.target_layers");
+            if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_ARRAY) {
+                const size_t n = gguf_get_arr_n(g, kid);
+                const auto * arr = static_cast<const int32_t *>(gguf_get_arr_data(g, kid));
+                target_layers.assign(arr, arr + n);
+            }
+        }
+        for (size_t s = 0; s < target_layers.size(); ++s) {
+            const int32_t il = target_layers[s];
+            llama_pm_kv_editor_layer kl;
+            load_req("kv_editor.kv_projs." + std::to_string(il) + ".weight", kl.kv_proj_w);
+            kl.slot_attn_logits.assign(
+                    slot_logits_all.begin() + (size_t) s * (size_t) ke.max_slots,
+                    slot_logits_all.begin() + (size_t) (s + 1) * (size_t) ke.max_slots);
+            kl.kv_gate_k = gk_all[s];
+            kl.kv_gate_v = gv_all[s];
+            if (has_pref && tensors.count("kv_editor.prefix_kv_projs." + std::to_string(il) + ".weight")) {
+                kl.has_prefix = true;
+                load_req("kv_editor.prefix_kv_projs." + std::to_string(il) + ".weight", kl.prefix_kv_proj_w);
+                const size_t p_elems = (size_t) ke.num_kv_prefix_tokens * (size_t) ke.max_slots;
+                kl.prefix_slot_attn_logits.assign(
+                        pslot_all.begin() + s * p_elems,
+                        pslot_all.begin() + (s + 1) * p_elems);
+                kl.prefix_gate_k = pgk_all[s];
+                kl.prefix_gate_v = pgv_all[s];
+            }
+            ke.layers[il] = std::move(kl);
+        }
+    }
+
+    // Optional PositionMemoryControlProjector (Channel 4)
+    if (get_bool("posmem.has_control_projector", false) && tensors.count("control_projector.q_proj.weight")) {
+        auto & cp = pm.control_projector;
+        cp.active         = true;
+        cp.hidden_dim     = pm.hidden_dim;
+        cp.value_dim      = pm.value_dim;
+        cp.context_dim    = get_i32("posmem.control_projector.context_dim", 0);
+        cp.max_slots      = get_i32("posmem.control_projector.max_slots", 128);
+        cp.max_gate_scale = get_f32("posmem.control_projector.max_gate_scale", 0.25f);
+        ggml_tensor * t_cq = load_req("control_projector.q_proj.weight", cp.q_proj_w);
+        if (cp.context_dim <= 0) cp.context_dim = (int32_t) t_cq->ne[1];
+        load_req("control_projector.k_proj.weight", cp.k_proj_w);
+        load_req("control_projector.v_proj.weight", cp.v_proj_w);
+        std::vector<float> sc_v, slot_logits_all, cg_all;
+        load_req("control_projector.score_scale", sc_v);
+        cp.score_scale = sc_v.empty() ? 1.0f : sc_v[0];
+        load_req("control_projector.slot_attn_logits", slot_logits_all);
+        load_req("control_projector.control_gates", cg_all);
+        std::vector<int32_t> target_layers;
+        {
+            const int kid = gguf_find_key(g, "posmem.control_projector.target_layers");
+            if (kid >= 0 && gguf_get_kv_type(g, kid) == GGUF_TYPE_ARRAY) {
+                const size_t n = gguf_get_arr_n(g, kid);
+                const auto * arr = static_cast<const int32_t *>(gguf_get_arr_data(g, kid));
+                target_layers.assign(arr, arr + n);
+            }
+        }
+        for (size_t s = 0; s < target_layers.size(); ++s) {
+            const int32_t il = target_layers[s];
+            llama_pm_control_projector_layer cl;
+            load_req("control_projector.layer_projs." + std::to_string(il) + ".weight", cl.layer_proj_w);
+            cl.slot_attn_logits.assign(
+                    slot_logits_all.begin() + (size_t) s * (size_t) cp.max_slots,
+                    slot_logits_all.begin() + (size_t) (s + 1) * (size_t) cp.max_slots);
+            cl.control_gate = cg_all[s];
+            cp.layers[il] = std::move(cl);
         }
     }
 

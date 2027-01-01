@@ -825,6 +825,16 @@ extern "C" {
         char     scope[128];
         char     decoder_identity[256];
         char     cache_identity[128];
+        bool     lattice_memory_active;
+        int32_t  lattice_num_queries;
+        bool     kv_editor_active;
+        int32_t  kv_prefix_tokens;
+        float    kv_editor_gate_scale;
+        float    kv_editor_delta_norm;
+        float    kv_editor_prefix_norm;
+        bool     control_projector_active;
+        float    control_projector_gate_scale;
+        float    control_projector_norm;
     };
 
     struct llama_position_memory_seq_stats {

@@ -1233,7 +1233,8 @@ struct llm_graph_context {
     llama_position_memory           * pos_mem;
     llama_position_memory_seq_state * pos_mem_state;
     mutable llm_graph_input_pos_mem * inp_pos_mem  = nullptr;
-    mutable ggml_tensor             * pm_retrieved = nullptr; // F32 [value_dim, n_tokens]
+    mutable ggml_tensor             * pm_retrieved = nullptr; // F32 [pack_stride, n_tokens] (retrieved [+ rich_slots + rich_scores])
+    mutable ggml_tensor             * pm_query_h   = nullptr; // F32 [hidden_dim, n_tokens] (hidden state at query_layer)
     mutable ggml_tensor             * pm_ffn_z     = nullptr; // F32 [ctx_dim, n_tokens]
     mutable ggml_tensor             * pm_ffn_z_out = nullptr; // F32 [ctx_dim, n_outputs] (last layer after inp_out_ids)
 
@@ -1279,6 +1280,7 @@ struct llm_graph_context {
     void          build_pm_retrieve(ggml_tensor * cur, int il) const;
     ggml_tensor * build_pm_layer(ggml_tensor * cur, int il, ggml_tensor ** kv_edit_out) const;
     void          build_pm_kv_add(ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * kv_edit) const;
+    ggml_tensor * build_pm_kv_prefix_add(ggml_tensor * attn_out, ggml_tensor * q, int il, float scale) const;
     void          build_pm_crop_out(ggml_tensor * inp_out_ids) const;
     ggml_tensor * build_pm_ffn_delta(ggml_tensor * x, int il, bool is_up) const;
     ggml_tensor * build_pm_memory_token_read(ggml_tensor * cur) const;

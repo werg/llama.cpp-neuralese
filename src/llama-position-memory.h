@@ -165,6 +165,244 @@ struct llama_pm_memory_token_reader {
     std::vector<float> mem_mlp_out_w; // [hidden_dim, memory_mlp_dim]
 };
 
+//
+// Shared Graded Lattice Memory v4.6 (zero-dependency pure C++17, WASM-safe)
+//
+
+enum llama_pm_lattice_dtype : int32_t {
+    LLAMA_PM_LATTICE_F32 = 0,
+    LLAMA_PM_LATTICE_I8  = 1,
+    LLAMA_PM_LATTICE_I4  = 2,
+};
+
+struct llama_pm_lattice_level_data {
+    int32_t                depth       = 0;
+    int32_t                value_dim   = 0;
+    int32_t                packed_dim  = 0;
+    int64_t                table_size  = 0;
+    llama_pm_lattice_dtype dtype       = LLAMA_PM_LATTICE_F32;
+
+    // Sparse sorted active rows (tiny RAM/WASM even for d=9..11!)
+    std::vector<int64_t> indices;     // [U] strictly sorted
+    std::vector<float>   masses;      // [U]
+    std::vector<float>   val_f32;     // [U * value_dim] when dtype == F32
+    std::vector<uint8_t> val_bytes;   // [U * packed_dim] when dtype == I8 (cast int8_t) or I4 (packed nibbles)
+    std::vector<float>   val_scales;  // [U] when dtype == I8 or I4
+
+    // Fast O(1) lookup table when table_size <= 262144 (maps slot_idx -> sparse row index, or -1 if blank)
+    std::vector<int32_t> direct_pos;
+
+    void build_index();
+    bool lookup_row(int64_t slot_idx, float & out_mass, float * out_val_sum) const;
+};
+
+struct llama_pm_lattice_bank {
+    std::vector<llama_pm_lattice_level_data> levels; // [L]
+};
+
+struct llama_pm_lattice_resblock {
+    std::vector<float> norm_w; // [H]
+    std::vector<float> norm_b; // [H]
+    std::vector<float> up_w;   // [H, H]
+    std::vector<float> up_b;   // [H]
+    std::vector<float> down_w; // [H, H]
+    std::vector<float> down_b; // [H]
+};
+
+struct llama_pm_lattice {
+    bool    active               = false;
+    int32_t key_dim              = 0;
+    int32_t value_dim            = 0;
+    int32_t simplex_dim          = 16;
+    int32_t num_paths            = 8;
+    int32_t num_levels           = 0;
+    int32_t router_hidden_dim    = 0;
+    int32_t router_num_layers    = 1;
+    int32_t scratchpad_dim       = 0;
+    int32_t ffn_h_s              = 0;
+    int32_t ffn_h_v              = 0;
+    int32_t num_node_facets      = 0;
+    int32_t facet_rank           = 0;
+    int32_t num_queries          = 1;
+    int32_t step_top_k           = 2;
+    float   alpha                = 0.05f;
+    float   router_temp          = 0.5f;
+    float   nav_logit_bound      = 3.0f;
+    float   early_exit_threshold = 0.0f;
+    float   min_hit_confidence   = 1e-4f;
+
+    std::vector<int32_t> dyadic_depths;    // [L]
+    std::vector<int32_t> level_value_dims; // [L]
+    std::vector<float>   step_deltas;      // [L]
+    std::vector<float>   depths_f;         // [L]
+    std::vector<float>   level_scales;     // [L] = 1 + 0.5 * tanh(level_logits)
+
+    // Pascal's triangle binomial table binom[n * binom_stride + k]
+    int32_t              binom_stride = 0;
+    std::vector<int64_t> binom;
+
+    // Optional MultiQueryLatticeProjector (Q > 1)
+    std::vector<float> mq_proj_w; // [Q * key_dim, key_dim]
+
+    // SharedSimplexRouter (closed-loop residual curved-walk router)
+    std::vector<float> router_norm_w;     // [key_dim]
+    std::vector<float> router_norm_b;     // [key_dim]
+    std::vector<float> router_fc1_w;      // [H, key_dim]
+    std::vector<float> router_fc1_b;      // [H]
+    std::vector<llama_pm_lattice_resblock> router_res_blocks;
+    std::vector<float> router_out_norm_w; // [H]
+    std::vector<float> router_out_norm_b; // [H]
+    std::vector<float> router_fc2_w;      // [P * L * k, H]
+    std::vector<float> router_fc2_b;      // [P * L * k]
+    std::vector<float> pos_to_step_w;     // [L * k, k]
+    std::vector<float> nav_to_step_w;     // [L * k, Ds]
+    std::vector<float> nav_level_logits;  // [L]
+
+    // LatticeValueWalker v4.6
+    std::vector<std::vector<float>> level_read_projs_w; // [L], empty if d_l == value_dim, else [value_dim, d_l]
+    std::vector<float> level_emb;            // [L, Ds]
+    std::vector<float> q_proj_w;             // [Ds, H]
+    std::vector<float> film_proj_w;          // [Dv, Ds]
+    std::vector<float> facet_router_w;       // [F, Ds]
+    std::vector<float> facet_down_w;         // [F * r, Dv]
+    std::vector<float> facet_up_w;           // [Dv, F * r]
+    std::vector<float> val_to_scratch_w;     // [Ds, Dv]
+    std::vector<float> s_gate_up_w;          // [2 * ffn_h_s, 3 * Ds]
+    std::vector<float> s_down_w;             // [Ds, ffn_h_s]
+    std::vector<float> scratch_level_logits; // [L]
+    std::vector<float> path_q_w;             // [Ds, Ds]
+    std::vector<float> path_k_w;             // [Ds, Ds]
+    std::vector<float> path_v_w;             // [Ds, Ds]
+    std::vector<float> path_out_w;           // [Ds, Ds]
+    std::vector<float> val_to_target_w;      // [Dv, Dv]
+    std::vector<float> target_to_ctx_w;      // [Ds, Dv]
+    std::vector<float> t_gate_up_w;          // [2 * ffn_h_v, 4 * Ds]
+    std::vector<float> t_down_w;             // [Dv, ffn_h_v]
+    std::vector<float> target_level_logits;  // [L]
+    std::vector<float> depth_gate_proj_w;    // [1, Ds]
+    std::vector<float> erase_proj_w;         // [Dv, Ds]
+    std::vector<float> halt_proj_w;          // [1, Ds]
+
+    // Fast-path flags for zero-init untrained branches (computed once on load -> bit-exact speedup!)
+    bool has_nonzero_film       = false;
+    bool has_nonzero_facets     = false;
+    bool has_nonzero_depth_gate = false;
+    bool has_nonzero_t_down     = false;
+    bool has_nonzero_erase      = false;
+    bool has_nonzero_halt       = false;
+    bool has_nonzero_nav        = false;
+
+    // Main bank + optional per-scope banks (matching LatticePositionKB._scope_banks)
+    llama_pm_lattice_bank main_bank;
+    std::unordered_map<std::string, llama_pm_lattice_bank> scope_banks;
+
+    void finalize();
+    int32_t rich_slot_count() const {
+        return std::max(1, num_queries) * std::max(1, num_levels + num_paths);
+    }
+
+    void read_bank_single_query(
+            const llama_pm_lattice_bank & bank,
+            const float * key,
+            float * out_value,        // [value_dim]
+            float * out_slots,        // optional [(L + P) * value_dim]
+            float * out_scores,       // optional [L + P]
+            float & out_confidence,
+            float & out_occupancy,
+            bool  & out_hit) const;
+
+    void read_single(
+            const float * key,
+            const std::vector<std::string> * scopes, // nullptr = unfiltered (main_bank)
+            float * out_value,                       // [value_dim]
+            float * out_rich_slots,                  // optional [Q * (L + P) * value_dim]
+            float * out_rich_scores,                 // optional [Q * (L + P)]
+            bool  * out_hit) const;
+};
+
+//
+// PositionMemoryKVEditor (Channel 2: rich multi-slot additive KV edits + direct GQA KB KV prefix)
+//
+
+struct llama_pm_kv_editor_layer {
+    std::vector<float> kv_proj_w;        // [2 * kv_heads * head_dim, context_dim]
+    std::vector<float> slot_attn_logits; // [max_slots]
+    float              kv_gate_k = 0.0f;
+    float              kv_gate_v = 0.0f;
+
+    bool               has_prefix = false;
+    std::vector<float> prefix_kv_proj_w;        // [2 * kv_heads * head_dim, context_dim]
+    std::vector<float> prefix_slot_attn_logits; // [num_kv_prefix_tokens * max_slots]
+    float              prefix_gate_k = 0.0f;
+    float              prefix_gate_v = 0.0f;
+};
+
+struct llama_pm_kv_editor {
+    bool    active               = false;
+    int32_t hidden_dim           = 0;
+    int32_t value_dim            = 0;
+    int32_t num_kv_heads         = 0;
+    int32_t head_dim             = 0;
+    int32_t num_kv_prefix_tokens = 0;
+    int32_t context_dim          = 0;
+    int32_t max_slots            = 128;
+    float   max_gate_scale       = 0.25f;
+    float   score_scale          = 1.0f;
+
+    std::vector<float> q_proj_w;       // [context_dim, hidden_dim]
+    std::vector<float> k_proj_w;       // [context_dim, value_dim]
+    std::vector<float> v_proj_w;       // [context_dim, value_dim]
+    std::vector<float> prefix_queries; // [num_kv_prefix_tokens * context_dim]
+
+    std::unordered_map<int32_t, llama_pm_kv_editor_layer> layers;
+
+    std::atomic<float> last_delta_norm  { 0.0f };
+    std::atomic<float> last_prefix_norm { 0.0f };
+
+    bool has_layer(int32_t il) const {
+        return active && layers.find(il) != layers.end();
+    }
+    bool has_prefix_layer(int32_t il) const {
+        if (!active || num_kv_prefix_tokens <= 0) return false;
+        auto it = layers.find(il);
+        return it != layers.end() && it->second.has_prefix;
+    }
+    float gate_scale() const;
+};
+
+//
+// PositionMemoryControlProjector (Channel 4: full-lattice multi-layer steering/control vectors)
+//
+
+struct llama_pm_control_projector_layer {
+    std::vector<float> layer_proj_w;     // [hidden_dim, context_dim]
+    std::vector<float> slot_attn_logits; // [max_slots]
+    float              control_gate = 0.0f;
+};
+
+struct llama_pm_control_projector {
+    bool    active         = false;
+    int32_t hidden_dim     = 0;
+    int32_t value_dim      = 0;
+    int32_t context_dim    = 0;
+    int32_t max_slots      = 128;
+    float   max_gate_scale = 0.25f;
+    float   score_scale    = 1.0f;
+
+    std::vector<float> q_proj_w; // [context_dim, hidden_dim]
+    std::vector<float> k_proj_w; // [context_dim, value_dim]
+    std::vector<float> v_proj_w; // [context_dim, value_dim]
+
+    std::unordered_map<int32_t, llama_pm_control_projector_layer> layers;
+
+    std::atomic<float> last_norm { 0.0f };
+
+    bool has_layer(int32_t il) const {
+        return active && layers.find(il) != layers.end();
+    }
+    float gate_scale() const;
+};
+
 struct llama_position_memory {
     // Metadata & config
     std::string directory;
@@ -214,6 +452,9 @@ struct llama_position_memory {
     llama_pm_match_verifier      verifier;
     llama_pm_ffn_hyperlora       ffn_hyperlora;
     llama_pm_memory_token_reader mtr;
+    llama_pm_lattice             lattice;
+    llama_pm_kv_editor           kv_editor;
+    llama_pm_control_projector   control_projector;
 
     // Live atomic counters
     std::atomic<int64_t> total_hits               { 0 };
@@ -222,6 +463,19 @@ struct llama_position_memory {
     std::atomic<int64_t> total_memory_token_reads { 0 };
 
     // Runtime helpers
+    bool needs_rich_pack() const {
+        return kv_editor.active || control_projector.active;
+    }
+    int32_t rich_slot_count() const {
+        return lattice.active ? lattice.rich_slot_count() : 1;
+    }
+    int32_t retrieve_pack_stride() const {
+        if (!needs_rich_pack()) {
+            return value_dim;
+        }
+        const int32_t k = rich_slot_count();
+        return value_dim * (1 + k) + k;
+    }
     bool has_layer_reader(int32_t il) const {
         return layer_readers.find(il) != layer_readers.end();
     }
@@ -240,7 +494,10 @@ struct llama_position_memory {
             const float * hidden,
             float       * out_value,
             bool        * out_hit,
-            const std::vector<uint8_t> * allowed_scopes = nullptr) const;
+            const std::vector<uint8_t> * allowed_scopes = nullptr,
+            const std::vector<std::string> * req_scope_names = nullptr,
+            float       * out_rich_slots = nullptr,
+            float       * out_rich_scores = nullptr) const;
 
     void retrieve_tokens(
             const float * hidden,       // [n_tokens, hidden_dim]
@@ -249,19 +506,30 @@ struct llama_position_memory {
             int ith,
             int nth,
             llama_position_memory_seq_state * seq_state,
-            float * out_retrieved) const; // [n_tokens, value_dim]
+            float * out_retrieved) const; // [n_tokens, retrieve_pack_stride()]
 
     void encode_ffn_context(
-            const float * retrieved,    // [n_tokens, value_dim]
+            const float * retrieved,    // [n_tokens, retrieve_pack_stride()]
             int64_t n_tokens,
             int ith,
             int nth,
             float * out_z) const;       // [n_tokens, ctx_dim]
 
+    void apply_layer_control(
+            int32_t il,
+            const float * hidden,       // [n_tokens, hidden_dim]
+            const float * retrieved,    // [n_tokens, retrieve_pack_stride()]
+            const float * query_hidden, // [n_tokens, hidden_dim]
+            const int32_t * meta,       // [n_tokens, 4]
+            int64_t n_tokens,
+            int ith,
+            int nth,
+            float * out_hidden) const;  // [n_tokens, hidden_dim]
+
     void apply_layer_residual(
             int32_t il,
             const float * hidden,       // [n_tokens, hidden_dim]
-            const float * retrieved,    // [n_tokens, value_dim]
+            const float * retrieved,    // [n_tokens, retrieve_pack_stride()]
             const int32_t * meta,       // [n_tokens, 4]
             int64_t n_tokens,
             int ith,
@@ -271,12 +539,27 @@ struct llama_position_memory {
     void apply_layer_kv(
             int32_t il,
             const float * hidden,       // [n_tokens, hidden_dim]
-            const float * retrieved,    // [n_tokens, value_dim]
+            const float * retrieved,    // [n_tokens, retrieve_pack_stride()]
+            const float * query_hidden, // [n_tokens, hidden_dim] (nullable)
             const int32_t * meta,       // [n_tokens, 4]
             int64_t n_tokens,
             int ith,
             int nth,
             float * out_kv_edit) const; // [n_tokens, 2 * kv_heads * head_dim]
+
+    void apply_kv_prefix(
+            int32_t il,
+            float scale,
+            const float * attn_out,     // [n_tokens, n_head_q * head_dim]
+            const float * q_rot,        // [n_tokens, n_head_q * head_dim]
+            int32_t n_head_q,
+            const float * retrieved,    // [n_tokens, retrieve_pack_stride()]
+            const float * query_hidden, // [n_tokens, hidden_dim]
+            const int32_t * meta,       // [n_tokens, 4]
+            int64_t n_tokens,
+            int ith,
+            int nth,
+            float * out_attn) const;    // [n_tokens, n_head_q * head_dim]
 
     void apply_ffn_delta(
             int32_t il,
@@ -307,12 +590,15 @@ struct llama_pm_op_ctx {
     llama_position_memory_seq_state * seq_state = nullptr;
     int32_t                           il        = -1;
     bool                              is_up     = true;
+    float                             scale     = 0.0f;
 };
 
 // GGML custom op callbacks
 void llama_pm_custom_retrieve(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_pm_custom_encode_z(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+void llama_pm_custom_layer_control(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_pm_custom_layer_residual(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_pm_custom_layer_kv(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+void llama_pm_custom_kv_prefix(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_pm_custom_ffn_delta(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 void llama_pm_custom_mtr(struct ggml_tensor * dst, int ith, int nth, void * userdata);

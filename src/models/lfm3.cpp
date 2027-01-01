@@ -142,6 +142,7 @@ llama_model_lfm3::graph<decision>::graph(const llama_model & model, const llm_gr
         ggml_tensor * attn_out = build_attn(inp_attn,
                 NULL, NULL, NULL,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
+        attn_out = build_pm_kv_prefix_add(attn_out, q, il, 1.0f / sqrtf(float(n_embd_head)));
         cb(attn_out, "attn_out", il);
 
         ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur_in);

@@ -1928,17 +1928,19 @@ void llm_graph_context::build_pm_retrieve(ggml_tensor * cur, int il) const {
         return;
     }
     ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+    pm_query_h = cur_c;
     ggml_tensor * meta  = build_pm_meta(n_tokens);
     ggml_tensor * args[2] = { cur_c, meta };
-    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, 0.0f });
+    const int64_t pack_stride = pos_mem->retrieve_pack_stride();
     pm_retrieved = ggml_custom_4d(
-            ctx0, GGML_TYPE_F32, pos_mem->value_dim, n_tokens, 1, 1,
+            ctx0, GGML_TYPE_F32, pack_stride, n_tokens, 1, 1,
             args, 2, llama_pm_custom_retrieve, GGML_N_TASKS_MAX, op_ctx);
     ggml_set_name(pm_retrieved, "pm_retrieved");
 
     if (pos_mem->ffn_hyperlora.active) {
         ggml_tensor * z_args[1] = { pm_retrieved };
-        auto * z_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
+        auto * z_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, 0.0f });
         pm_ffn_z = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, pos_mem->ffn_hyperlora.context_dim, n_tokens, 1, 1,
                 z_args, 1, llama_pm_custom_encode_z, GGML_N_TASKS_MAX, z_ctx);
@@ -1951,28 +1953,50 @@ ggml_tensor * llm_graph_context::build_pm_layer(ggml_tensor * cur, int il, ggml_
     if (kv_edit_out) {
         *kv_edit_out = nullptr;
     }
-    if (!pos_mem || !pm_retrieved || !pos_mem->has_layer_reader(il)) {
+    if (!pos_mem || !pm_retrieved) {
+        return cur;
+    }
+    const bool has_ctrl = pos_mem->control_projector.has_layer(il);
+    const bool has_res  = pos_mem->is_layer_residual(il);
+    const bool has_kv   = pos_mem->is_layer_kv(il) || pos_mem->kv_editor.has_layer(il);
+    if (!has_ctrl && !has_res && !has_kv) {
         return cur;
     }
     ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
     ggml_tensor * meta  = build_pm_meta(n_tokens);
-    ggml_tensor * args[3] = { cur_c, pm_retrieved, meta };
-    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true });
-    if (pos_mem->is_layer_residual(il)) {
-        ggml_tensor * edited = ggml_custom_4d(
+    ggml_tensor * qh_c  = pm_query_h ? pm_query_h : cur_c;
+
+    // 1. Full-lattice Control Vector applies FIRST (before reader.apply_layer), matching shared_state.py & SGLang!
+    if (has_ctrl) {
+        ggml_tensor * c_args[4] = { cur_c, pm_retrieved, qh_c, meta };
+        auto * c_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, 0.0f });
+        cur_c = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, pos_mem->hidden_dim, n_tokens, 1, 1,
-                args, 3, llama_pm_custom_layer_residual, GGML_N_TASKS_MAX, op_ctx);
-        ggml_format_name(edited, "pm_residual_%d", il);
-        return edited;
+                c_args, 4, llama_pm_custom_layer_control, GGML_N_TASKS_MAX, c_ctx);
+        ggml_format_name(cur_c, "pm_control_%d", il);
     }
-    if (pos_mem->is_layer_kv(il) && kv_edit_out) {
+
+    // 2. PositionReader residual edit (if present on this layer)
+    if (has_res) {
+        ggml_tensor * r_args[3] = { cur_c, pm_retrieved, meta };
+        auto * r_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, 0.0f });
+        cur_c = ggml_custom_4d(
+                ctx0, GGML_TYPE_F32, pos_mem->hidden_dim, n_tokens, 1, 1,
+                r_args, 3, llama_pm_custom_layer_residual, GGML_N_TASKS_MAX, r_ctx);
+        ggml_format_name(cur_c, "pm_residual_%d", il);
+    }
+
+    // 3. PositionReader KV edit + PositionMemoryKVEditor additive (delta_k, delta_v)
+    if (has_kv && kv_edit_out) {
+        ggml_tensor * k_args[4] = { cur_c, pm_retrieved, qh_c, meta };
+        auto * k_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, 0.0f });
         ggml_tensor * kv_edit = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, pos_mem->head_dim, pos_mem->kv_heads, 2, n_tokens,
-                args, 3, llama_pm_custom_layer_kv, GGML_N_TASKS_MAX, op_ctx);
+                k_args, 4, llama_pm_custom_layer_kv, GGML_N_TASKS_MAX, k_ctx);
         ggml_format_name(kv_edit, "pm_kv_%d", il);
         *kv_edit_out = kv_edit;
     }
-    return cur;
+    return cur_c;
 }
 
 void llm_graph_context::build_pm_kv_add(ggml_tensor * & k, ggml_tensor * & v, ggml_tensor * kv_edit) const {
@@ -1985,6 +2009,26 @@ void llm_graph_context::build_pm_kv_add(ggml_tensor * & k, ggml_tensor * & v, gg
     ggml_tensor * dv = ggml_cont(ctx0, ggml_view_3d(ctx0, kv_edit, hd, nh, n_tokens, kv_edit->nb[1], kv_edit->nb[3], kv_edit->nb[2]));
     k = ggml_add(ctx0, k, dk);
     v = ggml_add(ctx0, v, dv);
+}
+
+ggml_tensor * llm_graph_context::build_pm_kv_prefix_add(
+        ggml_tensor * attn_out,
+        ggml_tensor * q,
+        int il,
+        float scale) const {
+    if (!pos_mem || !pm_retrieved || !pm_query_h || !pos_mem->kv_editor.has_prefix_layer(il)) {
+        return attn_out;
+    }
+    ggml_tensor * ao_c = ggml_is_contiguous(attn_out) ? attn_out : ggml_cont(ctx0, attn_out);
+    ggml_tensor * q_c  = ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q);
+    ggml_tensor * meta = build_pm_meta(n_tokens);
+    ggml_tensor * args[5] = { ao_c, q_c, pm_retrieved, pm_query_h, meta };
+    auto * op_ctx = res->add_pm_op_ctx({ pos_mem, pos_mem_state, il, true, scale });
+    ggml_tensor * out = ggml_custom_4d(
+            ctx0, GGML_TYPE_F32, ao_c->ne[0], ao_c->ne[1], ao_c->ne[2], ao_c->ne[3],
+            args, 5, llama_pm_custom_kv_prefix, GGML_N_TASKS_MAX, op_ctx);
+    ggml_format_name(out, "pm_kv_prefix_%d", il);
+    return out;
 }
 
 void llm_graph_context::build_pm_crop_out(ggml_tensor * inp_out_ids) const {
